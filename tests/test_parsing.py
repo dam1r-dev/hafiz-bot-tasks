@@ -1,0 +1,76 @@
+from datetime import datetime, timedelta
+
+import pytest
+
+from config import TZ
+from parsing import format_dt, format_remaining, parse_deadline, plural
+
+# Среда, 16 декабря 2026, 12:00
+WED = datetime(2026, 12, 16, 12, 0, tzinfo=TZ)
+FRI = datetime(2026, 12, 18, 12, 0, tzinfo=TZ)
+
+
+def dt(y, m, d, h=23, mi=59):
+    return datetime(y, m, d, h, mi, tzinfo=TZ)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("17.12", dt(2026, 12, 17)),
+        ("17.12 18:00", dt(2026, 12, 17, 18, 0)),
+        ("17.12 в 18:00", dt(2026, 12, 17, 18, 0)),
+        ("17 декабря 18:00", dt(2026, 12, 17, 18, 0)),
+        ("17 декабря", dt(2026, 12, 17)),
+        ("17 Дек 9:30", dt(2026, 12, 17, 9, 30)),
+        ("пятница", dt(2026, 12, 18)),
+        ("в пятницу 18:00", dt(2026, 12, 18, 18, 0)),
+        ("понедельник", dt(2026, 12, 21)),
+        ("завтра", dt(2026, 12, 17)),
+        ("10.01", dt(2027, 1, 10)),              # уже прошло в этом году → следующий
+        ("5 января 10:00", dt(2027, 1, 5, 10, 0)),
+        ("17.12.2027", dt(2027, 12, 17)),
+    ],
+)
+def test_parse_ok(text, expected):
+    assert parse_deadline(text, WED) == expected
+
+
+def test_friday_on_friday_is_next_week():
+    assert parse_deadline("пятница", FRI) == dt(2026, 12, 25)
+
+
+def test_default_time_is_2359():
+    result = parse_deadline("20.12", WED)
+    assert (result.hour, result.minute) == (23, 59)
+
+
+def test_result_is_in_almaty():
+    assert parse_deadline("20.12", WED).utcoffset() == timedelta(hours=5)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "абракадабра", "31.02", "17.13", "17.12 25:00", "17.12 18:61",
+     "32 декабря", "17 непонятного", "через неделю", "18:00", "17.12 18:00 лишнее"],
+)
+def test_parse_rejects(text):
+    assert parse_deadline(text, WED) is None
+
+
+def test_format_dt():
+    assert format_dt(dt(2026, 12, 18, 18, 0), WED) == "пт, 18 декабря, 18:00"
+    assert format_dt(dt(2027, 1, 5, 10, 0), WED) == "вт, 5 января 2027, 10:00"
+
+
+def test_format_remaining():
+    assert format_remaining(timedelta(days=2, hours=5, minutes=3)) == "2 д 5 ч"
+    assert format_remaining(timedelta(hours=3, minutes=10)) == "3 ч 10 мин"
+    assert format_remaining(timedelta(minutes=15)) == "15 мин"
+    assert format_remaining(timedelta(minutes=-1)) == "просрочено"
+
+
+def test_plural():
+    forms = ("день", "дня", "дней")
+    assert [plural(n, forms) for n in (1, 2, 5, 11, 21, 22, 25)] == [
+        "день", "дня", "дней", "дней", "день", "дня", "дней"]
