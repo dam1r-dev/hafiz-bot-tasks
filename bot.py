@@ -278,6 +278,10 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
         lines.append(f"🔔 Напомню: {parsing.format_when(upcoming, now())}")
     if days := habits.streak(marks, today):
         lines.append(f"🔥 Подряд: {days}")
+    week = habits.tally(marks, habits.week_start(today), today, today)
+    month = habits.tally(marks, today - timedelta(days=29), today, today)
+    if month[1]:
+        lines.append(f"📊 Неделя: {week[0]}/{week[1]} · 30 дней: {habits.percent(*month)}")
     is_today = habit.ready and today.weekday() in habit.days
     await show(
         update, (f"{header}\n\n" if header else "") + "\n".join(lines),
@@ -480,6 +484,11 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show(update, "Как назвать категорию?", kb.back_to_categories())
     elif action == "habits":
         await show_habits(update)
+    elif action == "hstats":
+        text = habits.stats_text(now()) or (
+            "📊 Пока нечего считать.\nСтатистика появится после первых отметок «Сделано»."
+        )
+        await show(update, text, kb.to_habits())
     elif action == "habitnew":
         context.user_data["pending"] = {"kind": "h_new"}
         await show(update, HABIT_HINT, kb.to_habits())
@@ -753,6 +762,7 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     await reminders.check_and_send(now(), send_reminder)
     await habits.check_and_send(now(), send_habit)
+    await habits.check_weekly(now(), send_digest)
     await reminders.check_digest(now(), send_digest)
 
 

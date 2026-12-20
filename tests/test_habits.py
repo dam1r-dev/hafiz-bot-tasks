@@ -228,3 +228,52 @@ def test_chat_empty_title_and_stranger(chat):  # noqa: F811
     assert "не вижу дела" in chat.say("каждый день 20:00")["text"]
     assert chat.say("Бег каждый день 7:00", chat_id=7) is None
     assert habits.all_habits() == []
+
+
+# ---------- статистика ----------
+
+def test_tally_and_weekly_report(base):
+    db.add_habit("Таджвид", "0123456", "20:00", at(7, 12))
+    db.add_habit("Тренировка", "024", "19:00", at(7, 12))
+    db.add_habit("Пауза", "0123456", "19:00", at(7, 12))
+    for d in range(14, 21):  # неделя пн 14.12 – вс 20.12
+        db.mark_habit(1, date(2026, 12, d), "done" if d != 16 else "asked")
+    db.mark_habit(2, date(2026, 12, 14), "done")
+    db.mark_habit(2, date(2026, 12, 16), "skipped")
+    db.mark_habit(2, date(2026, 12, 18), "done")
+    marks = habits.marks_of(1)
+    assert habits.tally(marks, date(2026, 12, 14), date(2026, 12, 20), date(2026, 12, 21)) == (6, 7)
+    # сегодняшний вопрос без ответа ещё не промах
+    assert habits.tally(marks, date(2026, 12, 14), date(2026, 12, 16), date(2026, 12, 16)) == (2, 2)
+
+    text = habits.weekly_report(at(21, 9))
+    assert "14.12–20.12" in text
+    assert text.index("🏆 2/2 Тренировка") < text.index("🟢 6/7 Таджвид")
+    assert "Всего: 8 из 9 (89%)" in text and "Пауза" not in text
+    assert "Таджвид, 4 подряд" in text
+
+
+def test_weekly_once_on_monday_morning(base):
+    out = []
+
+    async def send(text):
+        out.append(text)
+
+    db.add_habit("Таджвид", "0123456", "20:00", at(7, 12))
+    db.mark_habit(1, date(2026, 12, 18), "done")
+    assert not asyncio.run(habits.check_weekly(at(20, 10), send))  # воскресенье
+    assert not asyncio.run(habits.check_weekly(at(21, 8, 59), send))
+    assert asyncio.run(habits.check_weekly(at(21, 9), send))
+    assert not asyncio.run(habits.check_weekly(at(21, 9, 1), send))
+    assert len(out) == 1 and habits.weekly_report(at(28, 9)) is None
+
+
+def test_chat_stats(chat):  # noqa: F811
+    reply = chat.say("Таджвид каждый день 20:00")
+    assert "Пока нечего считать" in chat.press("hstats")["text"]
+    chat.press(f"h_done:1:{NOW.date().toordinal()}")
+    db.mark_habit(1, NOW.date() - timedelta(days=1), "asked")
+    text = chat.press("hstats")["text"]
+    assert "Таджвид" in text and "🟡 1/2" in text and "50%" in text
+    assert "Неделя: 1/2 · 30 дней: 50%" in chat.press("habit:1")["text"]
+    assert buttons(chat.press("habits"))["📊 Статистика"] == "hstats"

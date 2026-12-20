@@ -202,7 +202,10 @@ def habits(items: list[tuple[int, str]]) -> Markup:
         [Button(parsing.shorten(label, 50), callback_data=f"habit:{habit_id}")]
         for habit_id, label in items[:MAX_TASK_BUTTONS]
     ]
-    rows.append([Button("➕ Добавить дело", callback_data="habitnew")])
+    row = [Button("➕ Добавить дело", callback_data="habitnew")]
+    if items:
+        row.append(Button("📊 Статистика", callback_data="hstats"))
+    rows.append(row)
     return Markup(rows)
 
 

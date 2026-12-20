@@ -117,6 +117,114 @@ def streak(marks: dict[date, Mark], today: date) -> int:
     return count
 
 
+# ---------- статистика ----------
+# Считается по отметкам: «сделано» — да, вопрос без ответа за прошедший день — нет.
+# «Не сегодня» и дни, когда бот был выключен, в план не входят.
+
+REPORT_FROM = time(9, 0)
+REPORT_UNTIL = time(12, 0)
+
+
+def week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def tally(marks: dict[date, Mark], start: date, end: date, today: date) -> tuple[int, int]:
+    """(сделано, из скольких) за дни start..end включительно."""
+    done = missed = 0
+    for day, mark in marks.items():
+        if start <= day <= end:
+            done += mark.status == "done"
+            missed += mark.status == "asked" and day < today
+    return done, done + missed
+
+
+def score(done: int, planned: int) -> str:
+    if not planned:
+        return "—"
+    share = done / planned
+    icon = "🏆" if share == 1 else "🟢" if share >= 0.7 else "🟡" if share >= 0.4 else "🔴"
+    return f"{icon} {done}/{planned}"
+
+
+def percent(done: int, planned: int) -> str:
+    return f"{round(100 * done / planned)}%" if planned else "—"
+
+
+def stats_text(now: datetime) -> str | None:
+    """Экран «Статистика»: эта неделя, прошлая, 30 дней."""
+    today = now.astimezone(TZ).date()
+    this_week = week_start(today)
+    last_week = this_week - timedelta(days=7)
+    rows, total = [], [0, 0]
+    for habit in all_habits():
+        marks = marks_of(habit.id)
+        now_w = tally(marks, this_week, today, today)
+        prev_w = tally(marks, last_week, this_week - timedelta(days=1), today)
+        month = tally(marks, today - timedelta(days=29), today, today)
+        if not (now_w[1] or prev_w[1] or month[1]):
+            continue
+        total = [total[0] + month[0], total[1] + month[1]]
+        line = f"<b>{escape(parsing.shorten(habit.title, 40))}</b>\n      {score(*now_w)} · {score(*prev_w)} · {percent(*month)}"
+        if days := streak(marks, today):
+            line += f" · 🔥 {days}"
+        rows.append(line)
+    if not rows:
+        return None
+    return "\n\n".join([
+        "📊 <b>Статистика</b>\n<i>эта неделя · прошлая · 30 дней</i>",
+        "\n".join(rows),
+        f"За 30 дней сделано {percent(*total)}",
+    ])
+
+
+def weekly_report(now: datetime) -> str | None:
+    """Итоги прошлой недели, пн–вс. None — если отмечать было нечего."""
+    today = now.astimezone(TZ).date()
+    end = week_start(today) - timedelta(days=1)
+    start = end - timedelta(days=6)
+    rows, total, best = [], [0, 0], (0, "")
+    for habit in all_habits():
+        marks = marks_of(habit.id)
+        done, planned = tally(marks, start, end, today)
+        if not planned:
+            continue
+        total = [total[0] + done, total[1] + planned]
+        rows.append((done / planned, f"{score(done, planned)} {escape(parsing.shorten(habit.title, 40))}"))
+        best = max(best, (streak(marks, today), habit.title))
+    if not rows:
+        return None
+    share = total[0] / total[1]
+    verdict = (
+        "Идеальная неделя, машаАллах!" if share == 1 else
+        "Отличная неделя!" if share >= 0.8 else
+        "Хорошо, есть куда расти." if share >= 0.5 else
+        "Неделя была тяжёлой. Новая — новый шанс."
+    )
+    lines = [line for _, line in sorted(rows, key=lambda r: -r[0])]
+    blocks = [
+        f"📊 <b>Итоги недели</b> · {start.day}.{start.month:02}–{end.day}.{end.month:02}",
+        "\n".join(lines),
+        f"Всего: {total[0]} из {total[1]} ({percent(*total)})\n{verdict}",
+    ]
+    if best[0] > 1:
+        blocks.append(f"🔥 Лучшая серия: {escape(best[1])}, {best[0]} подряд")
+    return "\n\n".join(blocks)
+
+
+async def check_weekly(now: datetime, send: Callable[[str], Awaitable[None]]) -> bool:
+    """В понедельник утром, раз в неделю. Ошибка отправки — повтор через минуту."""
+    now = now.astimezone(TZ)
+    monday = week_start(now.date()).isoformat()
+    if not (REPORT_FROM <= now.time() < REPORT_UNTIL) or db.get_meta("last_weekly") == monday:
+        return False
+    text = weekly_report(now)
+    if text is not None:
+        await send(text)
+    db.set_meta("last_weekly", monday)
+    return text is not None
+
+
 # ---------- чтение из базы ----------
 
 def from_row(row) -> Habit:
