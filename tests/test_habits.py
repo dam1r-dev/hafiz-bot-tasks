@@ -1,0 +1,230 @@
+import asyncio
+from datetime import date, datetime, time, timedelta
+
+import pytest
+
+import bot
+import config
+import db
+import habits
+import keyboards as kb
+import parsing
+import reminders
+from tests.test_bot import NOW, buttons, chat  # noqa: F401  (chat — фикстура)
+
+ALL = parsing.EVERY_DAY
+
+
+@pytest.mark.parametrize("text, title, days, at", [
+    ("Таджвид каждый день 20:00", "Таджвид", ALL, time(20)),
+    ("каждый день в 21:00 почитать книгу", "Почитать книгу", ALL, time(21)),
+    ("Тренировка пн, ср, пт в 19:00", "Тренировка", (0, 2, 4), time(19)),
+    ("Тренировка понедельник среда и пятница 18:30", "Тренировка", (0, 2, 4), time(18, 30)),
+    ("Тренировка в понедельник, в среду, в пятницу", "Тренировка", (0, 2, 4), None),
+    ("Английский по будням в 8 вечера", "Английский", (0, 1, 2, 3, 4), time(20)),
+    ("Бег пн-пт 7:00", "Бег", (0, 1, 2, 3, 4), time(7)),
+    ("Коран с понедельника по пятницу в 6 утра", "Коран", (0, 1, 2, 3, 4), time(6)),
+    ("Уборка по субботам", "Уборка", (5,), None),
+    ("Звонить маме каждую пятницу", "Звонить маме", (4,), None),
+    ("Зарядка каждое утро", "Зарядка", ALL, time(8)),
+    ("Тренировка 3 раза в неделю", "Тренировка", (), None),
+])
+def test_recurring(text, title, days, at):
+    assert parsing.parse_schedule(text) == parsing.Schedule(title, days, at, True)
+
+
+@pytest.mark.parametrize("text", [
+    "Сдать отчёт в пятницу 18:00", "Перенести встречу со среды на пятницу",
+    "Поехать в горы в выходные", "Купить 5 марок завтра", "Полив раз в 2 дня",
+])
+def test_one_off_is_not_recurring(text):
+    assert not parsing.parse_schedule(text).recurring
+
+
+def test_parse_time():
+    assert parsing.parse_time("20.30") == time(20, 30)
+    assert parsing.parse_time("20") == time(20)
+    assert parsing.parse_time("7 утра") == time(7)
+    assert parsing.parse_time("25") is None
+    assert parsing.parse_time("вечером") is None
+
+
+# ---------- цикл напоминаний ----------
+
+@pytest.fixture
+def base(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "t.db"))
+    db.init_db()
+
+
+def at(day, hour, minute=0):
+    return datetime(2026, 12, day, hour, minute, tzinfo=config.TZ)
+
+
+def tick(moment):
+    out = []
+
+    async def send(ask):
+        out.append(ask.text)
+
+    asyncio.run(habits.check_and_send(moment, send))
+    return out
+
+
+def test_asks_three_times_then_next_day(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+    assert tick(at(16, 18, 59)) == []
+    assert "Пора" in tick(at(16, 19))[0]
+    assert tick(at(16, 19, 1)) == []
+    assert "Уже сделано?" in tick(at(16, 20))[0]
+    assert len(tick(at(16, 21))) == 1
+    assert tick(at(16, 22)) == []
+    assert "Пора" in tick(at(17, 19))[0]
+
+
+def test_answer_stops_reminders(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+    tick(at(16, 19))
+    db.mark_habit(1, date(2026, 12, 16), "done")
+    assert tick(at(16, 20)) == []
+    db.save_habit_ask(1, date(2026, 12, 16), at(16, 21))  # ответ пришёл во время отправки
+    assert tick(at(16, 21)) == []
+
+
+def test_only_on_chosen_days(base):
+    db.add_habit("Тренировка", "024", "19:00", at(16, 12))  # 16.12 — среда
+    fired = [d for d in range(16, 24) if tick(at(d, 19))]
+    assert fired == [16, 18, 21, 23]
+
+
+def test_time_already_passed_starts_next_day(base):
+    db.add_habit("Таджвид", "0123456", "10:00", at(16, 12))
+    assert tick(at(16, 12, 1)) == []
+    assert len(tick(at(17, 10))) == 1
+
+
+def test_night(base):
+    db.add_habit("Сухур", "0123456", "05:00", at(16, 12))
+    db.add_habit("Чтение", "0123456", "22:30", at(16, 12))
+    assert len(tick(at(16, 22, 30))) == 1
+    assert tick(at(16, 23, 30)) == []  # ночью вопрос не повторяется
+    assert len(tick(at(17, 5))) == 1   # но назначенное время соблюдается
+
+
+def test_after_downtime(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+    assert tick(at(16, 23, 40)) == []
+    assert tick(at(17, 8)) == []
+    assert len(tick(at(17, 21))) == 1  # днём опоздавшее доходит
+
+
+def test_snooze_over_midnight(base):
+    db.add_habit("Чтение", "0123456", "22:50", at(16, 12))
+    tick(at(16, 23))
+    db.mark_habit(1, date(2026, 12, 16), "asked", at(17, 0, 10))
+    assert len(tick(at(17, 0, 10))) == 1
+
+
+def test_failed_send_is_retried(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+
+    async def broken(ask):
+        raise RuntimeError
+
+    assert asyncio.run(habits.check_and_send(at(16, 19), broken)) == 0
+    assert len(tick(at(16, 19, 1))) == 1
+
+
+def test_streak():
+    def marks(*statuses):  # от сегодня в прошлое
+        return {date(2026, 12, 20) - timedelta(days=i): habits.Mark(s, 1, None)
+                for i, s in enumerate(statuses)}
+
+    today = date(2026, 12, 20)
+    assert habits.streak(marks("asked", "done", "skipped", "done", "asked", "done"), today) == 2
+    assert habits.streak(marks("done", "asked"), today) == 1
+
+
+def test_digest_with_schedule_only(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+    out = []
+
+    async def send(text):
+        out.append(text)
+
+    asyncio.run(reminders.check_digest(at(17, 9), send))
+    assert "По расписанию" in out[0] and "19:00 — Таджвид" in out[0]
+
+
+# ---------- чат ----------
+
+def test_chat_add_answer_undo(chat):  # noqa: F811
+    reply = chat.say("Таджвид <основы> каждый день 20:00")
+    assert "Таджвид &lt;основы&gt;" in reply["text"] and "сегодня, 20:00" in reply["text"]
+    assert db.list_open_tasks() == []
+    today = NOW.date().toordinal()
+    reply = chat.press(f"h_done:1:{today}")
+    assert "сделано" in reply["text"]
+    assert "завтра, 20:00" in chat.press("habit:1")["text"]
+    chat.press(buttons(reply)["↩️ Отменить"])
+    assert db.habit_log(1) == []  # время ещё не наступило — напоминание придёт
+
+
+def test_chat_several_lines(chat):  # noqa: F811
+    reply = chat.say("Таджвид каждый день 20:00\nТренировка пн, ср, пт 19:00\n\nКнига по выходным 21:00")
+    assert len(habits.all_habits()) == 3
+    assert "Книга" not in reply["text"].split("Все дела")[0]
+
+
+def test_chat_asks_days_and_time(chat):  # noqa: F811
+    reply = chat.say("Тренировка 3 раза в неделю")
+    assert chat.press(buttons(reply)["➡️ Дальше"]) is None and "хотя бы один" in chat.alert()
+    for day in ("Пн", "Ср", "Пт"):
+        reply = chat.press(buttons(reply)[day])
+    reply = chat.press(buttons(reply)["➡️ Дальше"])
+    assert "Не понял время" in chat.say("абракадабра")["text"]
+    assert "пн, ср, пт, 19:30" in chat.say("19:30")["text"]
+    assert buttons(reply)["19:00"] == "h_at:1:1140"
+
+
+def test_chat_single_weekday(chat):  # noqa: F811
+    chat.say("Футбол сб 10:00")
+    assert len(db.list_open_tasks()) == 1 and habits.all_habits() == []
+    chat.say(kb.MENU_HABITS)
+    chat.press("habitnew")
+    chat.say("Футбол сб 10:00")
+    assert habits.get(1).days == (5,)
+
+
+def test_chat_edit_by_text(chat):  # noqa: F811
+    chat.say("Бег каждый день 7:00")
+    chat.press("h_days:1")
+    assert "Не понял дни" in chat.say("когда-нибудь")["text"]
+    chat.say("вт, чт")
+    chat.press("h_time:1")
+    chat.say("8 вечера")
+    chat.press("h_name:1")
+    chat.say("Бег в парке")
+    habit = habits.get(1)
+    assert (habit.title, habit.days, habit.at) == ("Бег в парке", (1, 3), time(20))
+
+
+def test_chat_snooze_pause_delete(chat, monkeypatch):  # noqa: F811
+    chat.say("Бег каждый день 12:30")
+    assert len(tick(at(16, 12, 30))) == 1
+    monkeypatch.setattr(bot, "now", lambda: at(16, 12, 40))
+    assert "13:40" in chat.press(f"h_later:1:{NOW.date().toordinal()}")["text"]
+    assert tick(at(16, 13, 30)) == [] and len(tick(at(16, 13, 40))) == 1
+    assert "На паузе" in chat.press("h_pause:1")["text"]
+    assert tick(at(17, 12, 30)) == []
+    chat.press("h_pause:1")
+    assert len(tick(at(17, 12, 30))) == 1
+    chat.press("h_delyes:1")
+    assert habits.all_habits() == [] and db.habit_log(1) == []
+    assert "уже нет" in chat.press("habit:1")["text"]
+
+
+def test_chat_empty_title_and_stranger(chat):  # noqa: F811
+    assert "не вижу дела" in chat.say("каждый день 20:00")["text"]
+    assert chat.say("Бег каждый день 7:00", chat_id=7) is None
+    assert habits.all_habits() == []

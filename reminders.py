@@ -165,8 +165,10 @@ def digest_due(now: datetime, last_date: str | None) -> bool:
     return DIGEST_FROM <= now.time() < DIGEST_UNTIL and last_date != now.date().isoformat()
 
 
-def digest_text(tasks: list[TaskState], now: datetime) -> str | None:
-    """Просроченное, сегодня и завтра. None — если писать не о чем."""
+def digest_text(
+    tasks: list[TaskState], now: datetime, today_habits: list[str] | None = None
+) -> str | None:
+    """Расписание на сегодня, просроченное, сегодня и завтра. None — если писать не о чем."""
     now = now.astimezone(TZ)
     overdue, today, tomorrow = [], [], []
     for task in sorted(tasks, key=lambda t: t.deadline):
@@ -177,10 +179,12 @@ def digest_text(tasks: list[TaskState], now: datetime) -> str | None:
             today.append(task)
         elif days == 1:
             tomorrow.append(task)
-    if not (overdue or today or tomorrow):
+    if not (overdue or today or tomorrow or today_habits):
         return None
 
     blocks = ["☀️ <b>Доброе утро! План на день</b>"]
+    if today_habits:
+        blocks.append("\n".join(["<b>🔁 По расписанию</b>", *today_habits]))
     for header, group in (
         ("‼️ Просрочено", overdue), ("🔴 Сегодня", today), ("🟡 Завтра", tomorrow),
     ):
@@ -233,10 +237,12 @@ async def check_and_send(now: datetime, send: Callable[[Reminder], Awaitable[Non
 async def check_digest(now: datetime, send: Callable[[str], Awaitable[None]]) -> bool:
     """Отправляет утреннюю сводку, если пора. Ошибка отправки — повтор через минуту."""
     import db
+    import habits
 
     if not digest_due(now, db.get_meta("last_digest")):
         return False
-    text = digest_text([state_from_row(row) for row in db.tasks_for_reminders()], now)
+    tasks = [state_from_row(row) for row in db.tasks_for_reminders()]
+    text = digest_text(tasks, now, habits.today_lines(now))
     if text is not None:
         await send(text)
     db.set_meta("last_digest", now.astimezone(TZ).date().isoformat())

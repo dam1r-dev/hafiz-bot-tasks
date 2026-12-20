@@ -1,5 +1,5 @@
 """Клавиатуры. callback_data имеет вид «действие:id[:значение]» (лимит Telegram — 64 байта)."""
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from telegram import InlineKeyboardButton as Button
 from telegram import InlineKeyboardMarkup as Markup
@@ -9,6 +9,7 @@ import parsing
 from config import TZ
 
 MENU_LIST = "📋 Мои задачи"
+MENU_HABITS = "🔁 Расписание"
 MENU_NEW = "➕ Новая"
 MENU_CATS = "📁 Категории"
 
@@ -17,7 +18,7 @@ MAX_TASK_BUTTONS = 30
 
 def menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[MENU_LIST], [MENU_NEW, MENU_CATS]], resize_keyboard=True, is_persistent=True
+        [[MENU_LIST, MENU_HABITS], [MENU_NEW, MENU_CATS]], resize_keyboard=True, is_persistent=True
     )
 
 
@@ -134,3 +135,85 @@ def confirm_category_delete(category_id: int) -> Markup:
 
 def back_to_categories() -> Markup:
     return Markup([[Button("⬅️ Назад", callback_data="cats")]])
+
+
+# ---------- расписание ----------
+# В кнопках дня лежит date.toordinal(): ответ на вчерашний вопрос засчитается вчерашнему дню.
+
+HABIT_TIMES = tuple(time(h) for h in (6, 7, 8, 9, 12, 15, 18, 19, 20, 21, 22))
+_DAY_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+
+def habit_ask(habit_id: int, day: date) -> Markup:
+    key = f"{habit_id}:{day.toordinal()}"
+    return Markup([
+        [Button("✅ Сделано", callback_data=f"h_done:{key}")],
+        [Button("⏰ Через час", callback_data=f"h_later:{key}"),
+         Button("⏭ Не сегодня", callback_data=f"h_skip:{key}")],
+    ])
+
+
+def habit_answered(habit_id: int, day: date) -> Markup:
+    return Markup([[Button("↩️ Отменить", callback_data=f"h_undo:{habit_id}:{day.toordinal()}"),
+                    Button("🔁 Расписание", callback_data="habits")]])
+
+
+def habit_card(habit_id: int, ready: bool, paused: bool, today: date | None, done: bool) -> Markup:
+    """today — если дело стоит на сегодня."""
+    rows = []
+    if today is not None:
+        action, label = ("h_undo", "↩️ Снять отметку") if done else ("h_done", "✅ Сделано сегодня")
+        rows.append([Button(label, callback_data=f"{action}:{habit_id}:{today.toordinal()}")])
+    rows.append([Button("📅 Дни", callback_data=f"h_days:{habit_id}"),
+                 Button("🕒 Время", callback_data=f"h_time:{habit_id}")])
+    row = [Button("✏️ Название", callback_data=f"h_name:{habit_id}")]
+    if ready:
+        row.append(Button("▶️ Включить" if paused else "⏸ Пауза", callback_data=f"h_pause:{habit_id}"))
+    rows.append(row)
+    rows.append([Button("🗑 Удалить", callback_data=f"h_del:{habit_id}"),
+                 Button("⬅️ К расписанию", callback_data="habits")])
+    return Markup(rows)
+
+
+def habit_days(habit_id: int, days: tuple[int, ...]) -> Markup:
+    buttons = [
+        Button(f"✅ {name}" if i in days else name, callback_data=f"h_day:{habit_id}:{i}")
+        for i, name in enumerate(_DAY_NAMES)
+    ]
+    return Markup([
+        buttons[:4], buttons[4:],
+        [Button("Каждый день", callback_data=f"h_all:{habit_id}"),
+         Button("➡️ Дальше", callback_data=f"h_ok:{habit_id}")],
+    ])
+
+
+def habit_times(habit_id: int) -> Markup:
+    buttons = [
+        Button(f"{t:%H:%M}", callback_data=f"h_at:{habit_id}:{t.hour * 60 + t.minute}")
+        for t in HABIT_TIMES
+    ]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    rows.append([Button("⬅️ Назад", callback_data=f"habit:{habit_id}")])
+    return Markup(rows)
+
+
+def habits(items: list[tuple[int, str]]) -> Markup:
+    rows = [
+        [Button(parsing.shorten(label, 50), callback_data=f"habit:{habit_id}")]
+        for habit_id, label in items[:MAX_TASK_BUTTONS]
+    ]
+    rows.append([Button("➕ Добавить дело", callback_data="habitnew")])
+    return Markup(rows)
+
+
+def confirm_habit_delete(habit_id: int) -> Markup:
+    return Markup([[Button("🗑 Да, удалить", callback_data=f"h_delyes:{habit_id}"),
+                    Button("⬅️ Назад", callback_data=f"habit:{habit_id}")]])
+
+
+def back_to_habit(habit_id: int) -> Markup:
+    return Markup([[Button("⬅️ Назад", callback_data=f"habit:{habit_id}")]])
+
+
+def to_habits() -> Markup:
+    return Markup([[Button("🔁 К расписанию", callback_data="habits")]])

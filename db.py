@@ -1,7 +1,7 @@
 """Все SQL-запросы. Даты хранятся строками ISO 8601 с поясом Asia/Almaty."""
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 
 import config
 
@@ -23,6 +23,25 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_reminder_at TEXT NULL,
     -- Зарезервировано под будущую синхронизацию с Google Calendar.
     gcal_event_id    TEXT NULL
+);
+-- Повторяющиеся дела. days — цифры дней недели, «024» = пн, ср, пт.
+CREATE TABLE IF NOT EXISTS habits (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL,
+    days        TEXT NOT NULL DEFAULT '',
+    at          TEXT NULL,
+    paused      INTEGER NOT NULL DEFAULT 0,
+    -- Расписание действует с этого момента: более ранние напоминания не досылаются.
+    active_from TEXT NOT NULL
+);
+-- Одна строка на дело и день. status: asked (ждём ответа), done, skipped.
+CREATE TABLE IF NOT EXISTS habit_log (
+    habit_id INTEGER NOT NULL REFERENCES habits(id),
+    day      TEXT NOT NULL,
+    status   TEXT NOT NULL,
+    asks     INTEGER NOT NULL DEFAULT 0,
+    next_at  TEXT NULL,
+    PRIMARY KEY (habit_id, day)
 );
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -202,3 +221,89 @@ def delete_category(category_id: int) -> int:
         ).rowcount
         conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
         return moved
+
+
+# ---------- расписание ----------
+
+def add_habit(title: str, days: str, at: str | None, now: datetime) -> int:
+    with _connect() as conn:
+        return conn.execute(
+            "INSERT INTO habits(title, days, at, active_from) VALUES (?, ?, ?, ?)",
+            (title, days, at, to_iso(now)),
+        ).lastrowid
+
+
+def list_habits() -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM habits ORDER BY at IS NULL, at, id").fetchall()
+
+
+def get_habit(habit_id: int) -> sqlite3.Row | None:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM habits WHERE id = ?", (habit_id,)).fetchone()
+
+
+def rename_habit(habit_id: int, title: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE habits SET title = ? WHERE id = ?", (title, habit_id))
+
+
+def set_habit_schedule(
+    habit_id: int, days: str, at: str | None, paused: bool, now: datetime
+) -> None:
+    """Новое расписание действует с `now`; прежний неотвеченный вопрос снимается."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE habits SET days = ?, at = ?, paused = ?, active_from = ? WHERE id = ?",
+            (days, at, int(paused), to_iso(now), habit_id),
+        )
+        conn.execute(
+            "DELETE FROM habit_log WHERE habit_id = ? AND day = ? AND status = 'asked'",
+            (habit_id, now.astimezone(config.TZ).date().isoformat()),
+        )
+        conn.execute("UPDATE habit_log SET next_at = NULL WHERE habit_id = ?", (habit_id,))
+
+
+def delete_habit(habit_id: int) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM habit_log WHERE habit_id = ?", (habit_id,))
+        conn.execute("DELETE FROM habits WHERE id = ?", (habit_id,))
+
+
+def habit_log(habit_id: int) -> list[sqlite3.Row]:
+    """Отметки от новых к старым."""
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT * FROM habit_log WHERE habit_id = ? ORDER BY day DESC", (habit_id,)
+        ).fetchall()
+
+
+def mark_habit(
+    habit_id: int, day: date, status: str, next_at: datetime | None = None
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO habit_log(habit_id, day, status, next_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(habit_id, day) DO UPDATE "
+            "SET status = excluded.status, next_at = excluded.next_at",
+            (habit_id, day.isoformat(), status, to_iso(next_at) if next_at else None),
+        )
+
+
+def unmark_habit(habit_id: int, day: date) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM habit_log WHERE habit_id = ? AND day = ?", (habit_id, day.isoformat())
+        )
+
+
+def save_habit_ask(habit_id: int, day: date, next_at: datetime | None) -> None:
+    """Вопрос отправлен. Ответ, который успел прийти во время отправки, не затирается."""
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO habit_log(habit_id, day, status, asks, next_at) "
+            "VALUES (?, ?, 'asked', 1, ?) "
+            "ON CONFLICT(habit_id, day) DO UPDATE "
+            "SET asks = asks + 1, next_at = excluded.next_at WHERE status = 'asked'",
+            (habit_id, day.isoformat(), to_iso(next_at) if next_at else None),
+        )

@@ -1,5 +1,6 @@
 """Разбор и форматирование дат. Только чистые функции: `now` всегда передаётся явно."""
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from config import TZ
@@ -145,6 +146,150 @@ def split_task(text: str, now: datetime) -> tuple[str, datetime | None]:
 
 def _clean_title(tokens: list[str]) -> str:
     return " ".join(tokens).strip(" ,;:—–-")
+
+
+# ---------- повторяющиеся дела ----------
+
+EVERY_DAY = tuple(range(7))
+WORKDAYS = (0, 1, 2, 3, 4)
+WEEKEND = (5, 6)
+MORNING = time(8, 0)   # «каждое утро»
+EVENING = time(20, 0)  # «каждый вечер»
+
+_WEEKDAYS_PLURAL = {
+    "понедельникам": 0, "вторникам": 1, "средам": 2, "четвергам": 3,
+    "пятницам": 4, "субботам": 5, "воскресеньям": 6,
+}
+_ANY_WEEKDAY = _WEEKDAYS | _WEEKDAYS_PLURAL
+_W = r"\b(?:" + "|".join(sorted(_ANY_WEEKDAY, key=len, reverse=True)) + r")\b"
+_EVERY = r"\bкажд(?:ый|ую|ое|ые)\b"
+_RANGE = rf"(?:{_W}\s*[-–—]\s*{_W}|\bсо?\s+{_W}\s+по\s+{_W})"
+_DAY_ITEM = rf"(?:{_RANGE}|{_W})"
+_DAY_SEP = r"(?:\s*[,/]\s*(?:и\s+)?|\s+и\s+|\s+)(?:(?:в|во|по)\s+)?"
+_DAY_LIST_RE = re.compile(
+    rf"(?:(?P<every>(?:\bв\s+)?{_EVERY})\s+|(?P<po>\bпо)\s+|\b(?:в|во)\s+)?"
+    rf"{_DAY_ITEM}(?:{_DAY_SEP}{_DAY_ITEM})*"
+)
+# (выражение, дни, время по умолчанию)
+_REPEAT_RULES = tuple((re.compile(pattern), days, at) for pattern, days, at in (
+    (rf"(?:{_EVERY}\s+утро|\bпо\s+утрам)\b", EVERY_DAY, MORNING),
+    (rf"(?:{_EVERY}\s+вечер|\bпо\s+вечерам)\b", EVERY_DAY, EVENING),
+    (rf"(?:{_EVERY}\s+(?:будний|рабочий)\s+день|\bпо\s+(?:будням|будним\s+дням|рабочим\s+дням)|\bв\s+будни)\b",
+     WORKDAYS, None),
+    (rf"(?:{_EVERY}\s+выходные|\bпо\s+выходным(?:\s+дням)?)\b", WEEKEND, None),
+    (rf"(?:{_EVERY}\s+день|\bежедневно)\b", EVERY_DAY, None),
+))
+# Дни не названы: «3 раза в неделю» — бот спросит, какие именно.
+_WEEKLY_RE = re.compile(
+    r"\b(?:(?:\d|один|два|три|четыре|пять|шесть)\s+)?раза?\s+в\s+неделю\b|\bеженедельно\b"
+)
+_CLOCK_RE = re.compile(r"(?:\b(?:в|к)\s+)?(?<![\d:.])(\d{1,2}):(\d{2})(?![\d:])")
+_HOUR_RE = re.compile(
+    r"(?<!раз )\bв\s+(\d{1,2})(?:\s*(?:часов|часа|час|ч))?"
+    r"(?:\s+(утра|дня|вечера|ночи)\b|(?=[\s,;.]*$))"
+)
+
+
+@dataclass(frozen=True)
+class Schedule:
+    title: str
+    days: tuple[int, ...]  # 0 — понедельник; пусто, если дни не названы
+    at: time | None
+    recurring: bool        # явно повторяется, а не «в пятницу»
+
+
+def parse_schedule(text: str) -> Schedule:
+    """«Тренировка пн, ср, пт 19:00» → название, дни недели и время."""
+    rest = " ".join(text.split())
+    days: set[int] = set()
+    default_at = None
+    recurring = False
+
+    for pattern, rule_days, rule_at in _REPEAT_RULES:
+        if m := pattern.search(_plain(rest)):
+            rest = _cut(rest, m)
+            days.update(rule_days)
+            default_at = default_at or rule_at
+            recurring = True
+    if m := _WEEKLY_RE.search(_plain(rest)):
+        rest = _cut(rest, m)
+        recurring = True
+    matches = list(_DAY_LIST_RE.finditer(_plain(rest)))
+    if matches:
+        # «со среды на пятницу» — не список: берём самое длинное перечисление.
+        m = max(matches, key=lambda m: len(_days_in(m[0])[0]))
+        found, has_range = _days_in(m[0])
+        words = re.findall(r"\w+", m[0])
+        recurring = recurring or bool(
+            m["every"] or has_range or len(found) > 1
+            or any(w in _WEEKDAYS_PLURAL for w in words)
+            or (m["po"] and words[-1] in _WEEKDAYS_SHORT)
+        )
+        days.update(found)
+        rest = _cut(rest, m)
+
+    at, rest = _take_time(rest)
+    return Schedule(_clean_schedule_title(rest), tuple(sorted(days)), at or default_at, recurring)
+
+
+def parse_time(text: str) -> time | None:
+    """Ответ на вопрос «во сколько?»: «20:00», «20.30», «в 8 вечера», «20»."""
+    text = re.sub(r"^(\d{1,2})\.(\d{2})$", r"\1:\2", _plain(" ".join(text.split())))
+    for variant in (text, f"в {text}"):
+        at, rest = _take_time(variant)
+        if at is not None and not rest.strip(" .,"):
+            return at
+    return None
+
+
+def _plain(text: str) -> str:
+    """Для поиска; длина строки не меняется."""
+    return text.lower().replace("ё", "е")
+
+
+def _cut(text: str, m: re.Match) -> str:
+    return f"{text[:m.start()]} {text[m.end():]}".strip()
+
+
+def _days_in(text: str) -> tuple[set[int], bool]:
+    days, has_range = set(), False
+    for m in re.finditer(_DAY_ITEM, text):
+        found = [_ANY_WEEKDAY[w] for w in re.findall(_W, m[0])]
+        if len(found) == 2:
+            has_range = True
+            first, last = found
+            days.update((first + i) % 7 for i in range((last - first) % 7 + 1))
+        else:
+            days.update(found)
+    return days, has_range
+
+
+def _take_time(text: str) -> tuple[time | None, str]:
+    plain = _plain(text)
+    if m := _CLOCK_RE.search(plain):
+        hour, minute = int(m[1]), int(m[2])
+    elif m := _HOUR_RE.search(plain):
+        hour, minute = int(m[1]), 0
+        if m[2] in ("дня", "вечера") and hour < 12:
+            hour += 12
+        elif m[2] in ("ночи", "утра") and hour == 12:
+            hour = 0
+    else:
+        return None, text
+    if hour > 23 or minute > 59:
+        return None, text
+    return time(hour, minute), _cut(text, m)
+
+
+def _clean_schedule_title(text: str) -> str:
+    text = re.sub(r"\s+([,;])", r"\1", " ".join(text.split()))
+    text = re.sub(r"([,;])[\s,;]+", r"\1 ", text).strip(" ,;:—–-.")
+    return text[:1].upper() + text[1:]
+
+
+def format_days(days: tuple[int, ...]) -> str:
+    named = {EVERY_DAY: "каждый день", WORKDAYS: "по будням", WEEKEND: "по выходным"}
+    return named.get(tuple(days)) or ", ".join(_WEEKDAYS_SHORT[d] for d in days)
 
 
 # ---------- форматирование ----------

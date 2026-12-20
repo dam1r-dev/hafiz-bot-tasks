@@ -2,7 +2,7 @@
 import hashlib
 import logging
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from html import escape
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from telegram.ext import (
 
 import config
 import db
+import habits
 import keyboards as kb
 import parsing
 import reminders
@@ -37,6 +38,12 @@ MAX_TITLE = 200
 MAX_LISTED = 30
 DATE_HINT = "Например: <i>завтра 18:00</i>, <i>пятница</i>, <i>17.12</i>, <i>17 декабря 9:30</i>"
 NEW_HINT = "Напиши задачу и срок одним сообщением.\nНапример: <i>Сдать отчёт завтра 17:00</i>"
+HABIT_HINT = (
+    "Напиши дело, дни и время одним сообщением:\n"
+    "<i>Таджвид каждый день 20:00</i>\n"
+    "<i>Тренировка пн, ср, пт 19:00</i>\n\n"
+    "Можно сразу несколько, каждое с новой строки."
+)
 YES = {"да", "д", "yes", "y", "ок", "ok", "верно"}
 
 HELP = (
@@ -46,6 +53,9 @@ HELP = (
     "<i>Позвонить в банк в пятницу</i>\n\n"
     "Напомню за 5, 3 и 1 день, потом за 12, 6, 3 часа, за час и за 30 минут. "
     "Утром в 9:00 пришлю план на день.\n\n"
+    "Для повторяющихся дел назови дни:\n"
+    "<i>Таджвид каждый день 20:00</i>\n"
+    "<i>Тренировка пн, ср, пт 19:00</i>\n\n"
     "Остальное — кнопками внизу 👇"
 )
 DESCRIPTION = (
@@ -54,7 +64,7 @@ DESCRIPTION = (
 )
 SHORT_DESCRIPTION = "Хафиз помнит твои дедлайны"
 COMMANDS = [
-    ("list", "Мои задачи"), ("add", "Новая задача"), ("done", "Отметить готовое"),
+    ("list", "Мои задачи"), ("schedule", "Расписание"), ("add", "Новая задача"), ("done", "Отметить готовое"),
     ("categories", "Категории"), ("help", "Как пользоваться"),
 ]
 
@@ -163,6 +173,14 @@ def apply_deadline(task_id: int, deadline: datetime) -> None:
     db.set_deadline(task_id, deadline, reminders.initial_stage(deadline, now()))
 
 
+async def create(update: Update, context, text: str) -> None:
+    """Повторяющееся дело уходит в расписание, остальное — обычная задача."""
+    if items := schedules_in(text):
+        await create_habits(update, context, items)
+    else:
+        await create_task(update, context, text)
+
+
 async def create_task(update: Update, context, text: str) -> None:
     """«Сдать отчёт завтра 17:00» → задача с дедлайном и карточка для проверки."""
     context.user_data.pop("pending", None)
@@ -216,6 +234,221 @@ async def mark_done(update: Update, task) -> None:
     await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>", kb.done(task["id"]))
 
 
+# ---------- расписание ----------
+
+async def show_habits(update: Update, header: str = "") -> None:
+    items = habits.all_habits()
+    prefix = f"{header}\n\n" if header else ""
+    if not items:
+        await show(update, f"{prefix}🔁 <b>Расписание</b>\nПока пусто.\n\n{HABIT_HINT}", kb.habits([]))
+        return
+    today = now().date()
+    blocks = [
+        "🔁 <b>Расписание</b>",
+        "<b>Сегодня</b>\n" + ("\n".join(habits.today_lines(now())) or "Свободный день"),
+    ]
+    lines = ["<b>Все дела</b>"]
+    for habit in items:
+        line = f"• {escape(parsing.shorten(habit.title, 50))}\n      <i>{habit_when(habit)}</i>"
+        if days := habits.streak(habits.marks_of(habit.id), today):
+            line += f" · 🔥 {days}"
+        lines.append(line)
+    blocks.append("\n".join(lines))
+    blocks.append("Нажми на дело, чтобы отметить или изменить 👇")
+    await show(update, prefix + "\n\n".join(blocks), kb.habits([(h.id, h.title) for h in items]))
+
+
+def habit_when(habit: habits.Habit) -> str:
+    if not habit.days:
+        return "⚠️ не выбраны дни"
+    if habit.at is None:
+        return f"{parsing.format_days(habit.days)}, ⚠️ не выбрано время"
+    text = f"{parsing.format_days(habit.days)}, {habit.at:%H:%M}"
+    return f"{text} · на паузе" if habit.paused else text
+
+
+async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
+    habit, today = habits.get(habit_id), now().date()
+    marks = habits.marks_of(habit_id)
+    status = marks[today].status if today in marks else None
+    lines = [f"🔁 <b>{escape(habit.title)}</b>", f"📅 {habit_when(habit)}"]
+    if status in ("done", "skipped"):
+        lines.append("✅ Сегодня сделано" if status == "done" else "⏭ Сегодня пропуск")
+    if upcoming := habits.next_time(habit, status, now()):
+        lines.append(f"🔔 Напомню: {parsing.format_when(upcoming, now())}")
+    if days := habits.streak(marks, today):
+        lines.append(f"🔥 Подряд: {days}")
+    is_today = habit.ready and today.weekday() in habit.days
+    await show(
+        update, (f"{header}\n\n" if header else "") + "\n".join(lines),
+        kb.habit_card(habit_id, habit.ready, habit.paused, today if is_today else None,
+                      status in ("done", "skipped")),
+    )
+
+
+async def ask_habit_days(update: Update, context, habit: habits.Habit, header: str = "") -> None:
+    context.user_data["pending"] = {"kind": "h_days", "id": habit.id}
+    await show(
+        update, f"{header}🔁 <b>{escape(habit.title)}</b>\nВ какие дни? Отметь кнопками "
+        "или напиши, например: <i>пн, ср, пт</i>",
+        kb.habit_days(habit.id, habit.days),
+    )
+
+
+async def ask_habit_time(update: Update, context, habit: habits.Habit, header: str = "") -> None:
+    context.user_data["pending"] = {"kind": "h_time", "id": habit.id}
+    await show(
+        update, f"{header}🔁 <b>{escape(habit.title)}</b>\n"
+        "Во сколько напоминать? Выбери или напиши, например: <i>19:30</i>",
+        kb.habit_times(habit.id),
+    )
+
+
+async def next_habit_step(update: Update, context, habit_id: int, header: str) -> None:
+    """Спрашивает недостающее, а когда всё есть — показывает карточку."""
+    habit = habits.get(habit_id)
+    if not habit.days:
+        await ask_habit_days(update, context, habit)
+    elif habit.at is None:
+        await ask_habit_time(update, context, habit)
+    else:
+        await show_habit(update, habit_id, header)
+
+
+def schedules_in(text: str) -> list[parsing.Schedule]:
+    """Повторяющиеся дела из сообщения; пусто, если это обычная задача.
+
+    Несколько строк — несколько дел, но только если повторяется каждая.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) > 1:
+        found = [parsing.parse_schedule(line) for line in lines]
+        if all(s.recurring and s.title for s in found):
+            return found
+    single = parsing.parse_schedule(text)
+    return [single] if single.recurring else []
+
+
+async def create_habits(update: Update, context, items: list[parsing.Schedule]) -> None:
+    if not all(s.title for s in items):
+        await show(update, f"Вижу расписание, но не вижу дела.\n{HABIT_HINT}")
+        return
+    if any(len(s.title) > MAX_TITLE for s in items):
+        await show(update, f"Слишком длинное название, максимум {MAX_TITLE} символов.")
+        return
+    context.user_data.pop("pending", None)
+    ids = [
+        db.add_habit(s.title, "".join(map(str, s.days)), f"{s.at:%H:%M}" if s.at else None, now())
+        for s in items
+    ]
+    if len(ids) == 1:
+        await next_habit_step(update, context, ids[0], "Добавил в расписание.")
+    else:
+        await show_habits(update, f"Добавил в расписание: {len(ids)}.")
+
+
+async def handle_habit_button(update: Update, context, action: str, args: list[int]) -> str | None:
+    habit_id = args[0]
+    habit = habits.get(habit_id)
+    if habit is None:
+        await show(update, "Этого дела уже нет.", kb.to_habits())
+        return None
+    title = escape(habit.title)
+    if action in ("h_done", "h_skip", "h_later", "h_undo"):
+        await answer_habit(update, habit, action, date.fromordinal(args[1]))
+    elif action == "habit":
+        await show_habit(update, habit_id)
+    elif action == "h_days":
+        await ask_habit_days(update, context, habit)
+    elif action in ("h_day", "h_all"):
+        days = set(parsing.EVERY_DAY) if action == "h_all" else set(habit.days) ^ {args[1]}
+        habits.save_schedule(habit, now(), days=days)
+        await ask_habit_days(update, context, habits.get(habit_id))
+    elif action == "h_ok":
+        if not habit.days:
+            context.user_data["pending"] = {"kind": "h_days", "id": habit_id}
+            return "Выбери хотя бы один день."
+        await next_habit_step(update, context, habit_id, "✅ Расписание записано")
+    elif action == "h_time":
+        await ask_habit_time(update, context, habit)
+    elif action == "h_at":
+        habits.save_schedule(habit, now(), at=time(*divmod(args[1], 60)))
+        await next_habit_step(update, context, habit_id, "✅ Расписание записано")
+    elif action == "h_pause":
+        habits.save_schedule(habit, now(), paused=not habit.paused)
+        await show_habit(update, habit_id, "▶️ Снова напоминаю" if habit.paused else "⏸ На паузе, не напоминаю")
+    elif action == "h_name":
+        context.user_data["pending"] = {"kind": "h_name", "id": habit_id}
+        await show(update, f"Сейчас: <b>{title}</b>\nНапиши новое название.", kb.back_to_habit(habit_id))
+    elif action == "h_del":
+        await show(
+            update, f"Удалить «{title}» из расписания?\nОтметки тоже удалятся.",
+            kb.confirm_habit_delete(habit_id),
+        )
+    elif action == "h_delyes":
+        db.delete_habit(habit_id)
+        await show(update, f"🗑 Удалил: {title}", kb.to_habits())
+    return None
+
+
+async def answer_habit(update: Update, habit: habits.Habit, action: str, day: date) -> None:
+    title = escape(habit.title)
+    if action == "h_done":
+        db.mark_habit(habit.id, day, "done")
+        count = habits.streak(habits.marks_of(habit.id), now().date())
+        text = f"✅ <b>{title}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
+        await show(update, text, kb.habit_answered(habit.id, day))
+    elif action == "h_skip":
+        db.mark_habit(habit.id, day, "skipped")
+        await show(update, f"⏭ <b>{title}</b> — в этот раз пропускаем", kb.habit_answered(habit.id, day))
+    elif action == "h_later":
+        later = now() + habits.ASK_AGAIN
+        db.mark_habit(habit.id, day, "asked", later)
+        await show(update, f"⏰ <b>{title}</b>\nНапомню в {later:%H:%M}", kb.habit_ask(habit.id, day))
+    else:
+        if habit.ready and habit.on(day) > now():
+            db.unmark_habit(habit.id, day)  # отметили заранее — напоминание ещё впереди
+        else:
+            db.mark_habit(habit.id, day, "asked")
+        await show(update, f"❓ <b>{title}</b>\nОтметку снял.", kb.habit_ask(habit.id, day))
+
+
+async def on_habit_text(update: Update, context, pending: dict, text: str) -> None:
+    """Ответ на вопрос про дни, время или название."""
+    habit = habits.get(pending["id"])
+    if habit is None:
+        context.user_data.pop("pending", None)
+        await show(update, "Этого дела уже нет.", kb.to_habits())
+        return
+    if pending["kind"] == "h_name":
+        title = " ".join(text.split())
+        if len(title) > MAX_TITLE:
+            await show(update, f"Слишком длинно, максимум {MAX_TITLE} символов.", kb.back_to_habit(habit.id))
+            return
+        context.user_data.pop("pending", None)
+        db.rename_habit(habit.id, title)
+        await show_habit(update, habit.id, "✏️ Переименовал")
+        return
+
+    answer = parsing.parse_schedule(text)
+    if answer.recurring and answer.title:  # вместо ответа пришло новое дело
+        await create_habits(update, context, schedules_in(text))
+        return
+    if pending["kind"] == "h_days":
+        if not answer.days or answer.title:
+            await ask_habit_days(update, context, habit, "Не понял дни.\n\n")
+            return
+        habits.save_schedule(habit, now(), days=answer.days, at=answer.at)
+    else:
+        at = parsing.parse_time(text)
+        if at is None:
+            await ask_habit_time(update, context, habit, "Не понял время.\n\n")
+            return
+        habits.save_schedule(habit, now(), at=at)
+    context.user_data.pop("pending", None)
+    await next_habit_step(update, context, habit.id, "✅ Расписание записано")
+
+
 # ---------- кнопки ----------
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -245,6 +478,13 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
     elif action == "catnew":
         context.user_data["pending"] = {"kind": "category"}
         await show(update, "Как назвать категорию?", kb.back_to_categories())
+    elif action == "habits":
+        await show_habits(update)
+    elif action == "habitnew":
+        context.user_data["pending"] = {"kind": "h_new"}
+        await show(update, HABIT_HINT, kb.to_habits())
+    elif action == "habit" or action.startswith("h_"):
+        return await handle_habit_button(update, context, action, args)
     elif action in ("catdel", "catdelyes"):
         return await handle_category_delete(update, args[0], confirmed=action == "catdelyes")
     else:
@@ -332,10 +572,12 @@ async def handle_task_button(update: Update, context, action: str, args: list[in
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text.strip()
-    if text in (kb.MENU_LIST, kb.MENU_NEW, kb.MENU_CATS):
+    if text in (kb.MENU_LIST, kb.MENU_HABITS, kb.MENU_NEW, kb.MENU_CATS):
         context.user_data.pop("pending", None)
         if text == kb.MENU_LIST:
             await show_list(update)
+        elif text == kb.MENU_HABITS:
+            await show_habits(update)
         elif text == kb.MENU_CATS:
             await show_categories(update)
         else:
@@ -347,9 +589,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if text.lower().strip(".!") in YES:
             await show(update, "👍")  # привычка подтверждать дату словом «да»
             return
-        await create_task(update, context, text)
+        await create(update, context, text)
         return
 
+    if pending["kind"] == "h_new":
+        # Здесь и «Футбол сб 10:00» — повторяющееся дело, а не разовая задача.
+        await create_habits(update, context, schedules_in(text) or [parsing.parse_schedule(text)])
+        return
+    if pending["kind"].startswith("h_"):
+        await on_habit_text(update, context, pending, text)
+        return
     if pending["kind"] == "category":
         if await add_category(update, " ".join(text.split())):
             context.user_data.pop("pending", None)
@@ -372,8 +621,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # Ждём дату, но пришла новая задача со сроком — записываем её.
     title, deadline = parsing.split_task(text, now())
-    if title and deadline is not None:
-        await create_task(update, context, text)
+    if (title and deadline is not None) or any(s.title for s in schedules_in(text)):
+        await create(update, context, text)
         return
     await change_date(update, context, task_id, text)
 
@@ -410,7 +659,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = " ".join(context.args)
     if text:
-        await create_task(update, context, text)
+        await create(update, context, text)
     else:
         context.user_data.pop("pending", None)
         await show(update, NEW_HINT)
@@ -419,6 +668,11 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
     await show_list(update)
+
+
+async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await show_habits(update)
 
 
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -492,7 +746,13 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     async def send_digest(text: str) -> None:
         await context.bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=kb.to_list())
 
+    async def send_habit(ask: habits.Ask) -> None:
+        await context.bot.send_message(
+            config.OWNER_CHAT_ID, ask.text, reply_markup=kb.habit_ask(ask.habit_id, ask.day)
+        )
+
     await reminders.check_and_send(now(), send_reminder)
+    await habits.check_and_send(now(), send_habit)
     await reminders.check_digest(now(), send_digest)
 
 
@@ -542,7 +802,7 @@ def build_app(request=None) -> Application:
 
     handlers = {
         "start": cmd_help, "help": cmd_help, "cancel": cmd_cancel, "add": cmd_add,
-        "list": cmd_list, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
+        "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
     }
