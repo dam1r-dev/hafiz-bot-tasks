@@ -10,6 +10,8 @@ from reminders import (
     STAGES,
     TaskState,
     defer_quiet,
+    digest_due,
+    digest_text,
     in_quiet_hours,
     initial_stage,
     next_reminder,
@@ -80,7 +82,7 @@ def test_quiet_stage_waits_until_7():
     assert next_reminder(t, at(12, 21, 0, 30)) is None
     assert next_reminder(t, at(12, 21, 6, 30)) is None
     r = next_reminder(t, at(12, 21, 7))
-    assert r is not None and "6 часов" in r.text   # 12h и 6h сошлись в 07:00 → одна, ближайшая
+    assert r is not None and "через 5 часов" in r.text   # 12h и 6h сошлись в 07:00 → одна, ближайшая
 
 
 def test_missed_window_at_night_waits_until_morning():
@@ -116,7 +118,7 @@ def test_skipped_stage_is_not_sent():
 def test_regular_stage_sent_once():
     t = task(DL, stage=IDX["3d"])
     r = next_reminder(t, at(12, 17, 10))
-    assert r.text == "Напоминаю: Курсовая, дедлайн через 3 дня, вс, 20 декабря, 18:00"
+    assert r.text == "🗓 <b>Курсовая</b>\nДедлайн через 3 дня\n📅 вс, 20 декабря, 18:00"
     assert r.new_stage == IDX["3d"] + 1
     t2 = task(DL, stage=r.new_stage, last=at(12, 17, 10))
     assert next_reminder(t2, at(12, 17, 10, 1)) is None
@@ -126,16 +128,24 @@ def test_catch_up_sends_only_closest_stage():
     # бот лежал с 16.12, включился 20.12 в 13:00: прошли 3d, 1d, 12h, 6h
     t = task(DL, stage=IDX["3d"])
     r = next_reminder(t, at(12, 20, 13))
-    assert r.text == "❗❗❗ Через 6 часов дедлайн: Курсовая!!!"
+    assert r.text == "❗️❗️❗️ <b>Курсовая</b>\nДедлайн через 5 часов!\n📅 вс, 20 декабря, 18:00"
     assert r.new_stage == IDX["6h"] + 1
 
 
 def test_stage_texts():
-    assert next_reminder(task(DL, IDX["1d"]), at(12, 19, 10)).text == "⏰ Осталось 1 день: Курсовая"
-    assert next_reminder(task(DL, IDX["1h"]), at(12, 20, 17)).text == \
-        "🚨 ЧЕРЕЗ ЧАС: КУРСОВАЯ! Отметить: /done 7"
-    assert next_reminder(task(DL, IDX["30m"]), at(12, 20, 17, 30)).text == \
-        "🚨🚨 ЧЕРЕЗ 30 МИНУТ: КУРСОВАЯ! Отметить: /done 7"
+    def first_line(stage, now):
+        return next_reminder(task(DL, IDX[stage]), now).text.split("\n")[0]
+
+    assert "Дедлайн завтра" in next_reminder(task(DL, IDX["1d"]), at(12, 19, 10)).text
+    assert first_line("1h", at(12, 20, 17)) == "🚨 <b>ЧЕРЕЗ ЧАС: КУРСОВАЯ</b>"
+    assert first_line("30m", at(12, 20, 17, 30)) == "🚨🚨 <b>ЧЕРЕЗ 30 МИНУТ: КУРСОВАЯ</b>"
+    # пришло с опозданием — срок всё равно настоящий
+    assert first_line("1h", at(12, 20, 17, 20)) == "🚨 <b>ЧЕРЕЗ 40 МИНУТ: КУРСОВАЯ</b>"
+
+
+def test_title_is_escaped():
+    r = next_reminder(task(DL, IDX["1h"], title="a<b & c"), at(12, 20, 17))
+    assert "A&lt;B &amp; C" in r.text
 
 
 def test_30m_repeats_every_30_minutes():
@@ -151,17 +161,36 @@ def test_30m_repeats_every_30_minutes():
 def test_overdue_once_then_daily():
     t = task(DL, stage=IDX["1h"] + 1)
     r = next_reminder(t, at(12, 20, 18))
-    assert r.text == "Просрочено: Курсовая" and r.new_stage == OVERDUE_STAGE
+    assert r.text.startswith("‼️ <b>Просрочено: Курсовая</b>") and r.new_stage == OVERDUE_STAGE
     sent = task(DL, stage=OVERDUE_STAGE, last=at(12, 20, 18))
     assert next_reminder(sent, at(12, 21, 17, 59)) is None
-    assert next_reminder(sent, at(12, 21, 18)).text == "Просрочено: Курсовая"
+    assert next_reminder(sent, at(12, 21, 18)).text.startswith("‼️ <b>Просрочено")
 
 
 def test_overdue_respects_quiet_hours():
     dl = at(12, 20, 23, 30)
     t = task(dl, stage=ALL_STAGES_DONE, last=at(12, 20, 23, 0))
     assert next_reminder(t, at(12, 20, 23, 31)) is None
-    assert next_reminder(t, at(12, 21, 7)).text.startswith("Просрочено")
+    assert next_reminder(t, at(12, 21, 7)).text.startswith("‼️ <b>Просрочено")
+
+
+# ---------- утренняя сводка ----------
+
+def test_digest_window():
+    assert not digest_due(at(12, 20, 8, 59), None)
+    assert digest_due(at(12, 20, 9), None)
+    assert digest_due(at(12, 20, 9), "2026-12-19")
+    assert not digest_due(at(12, 20, 9, 1), "2026-12-20")
+    assert not digest_due(at(12, 20, 12), None)
+
+
+def test_digest_groups():
+    tasks = [task(at(12, 21, 10), title="Завтрашняя"), task(DL, title="Сегодняшняя"),
+             task(at(12, 19, 10), title="Старая"), task(at(12, 25, 10), title="Далёкая")]
+    text = digest_text(tasks, at(12, 20, 9))
+    assert text.index("Старая") < text.index("18:00 — Сегодняшняя") < text.index("10:00 — Завтрашняя")
+    assert "Далёкая" not in text
+    assert digest_text([task(at(12, 25, 10))], at(12, 20, 9)) is None
 
 
 # ---------- цикл отправки (без Telegram) ----------
@@ -176,10 +205,10 @@ def test_check_and_send_updates_db(tmp_path, monkeypatch):
     tid = db.add_task("Отчёт", at(12, 16, 12))
     db.set_deadline(tid, DL, initial_stage(DL, at(12, 16, 12)))
 
-    sent: list[str] = []
+    sent = []
 
-    async def send(text):
-        sent.append(text)
+    async def send(reminder):
+        sent.append(reminder)
 
     assert asyncio.run(reminders.check_and_send(at(12, 17, 10), send)) == 1
     assert asyncio.run(reminders.check_and_send(at(12, 17, 10, 1), send)) == 0

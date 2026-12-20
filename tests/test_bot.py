@@ -1,0 +1,268 @@
+"""Бот целиком, но вместо Telegram — заглушка, которая записывает исходящие запросы."""
+import asyncio
+import json
+from datetime import datetime, timedelta
+
+import pytest
+from telegram import Update
+from telegram.request import BaseRequest
+
+import bot
+import config
+import db
+import keyboards as kb
+
+OWNER = 42
+NOW = datetime(2026, 12, 16, 12, 0, tzinfo=config.TZ)  # среда
+
+
+class FakeTelegram(BaseRequest):
+    def __init__(self):
+        self.calls = []
+
+    read_timeout = 5
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        name = url.rsplit("/", 1)[1]
+        self.calls.append((name, request_data.parameters if request_data else {}))
+        if name == "getMe":
+            result = {"id": 1, "is_bot": True, "first_name": "H", "username": "hafiz_bot"}
+        elif name in ("sendMessage", "editMessageText"):
+            result = {"message_id": 1, "date": 0, "chat": {"id": OWNER, "type": "private"}}
+        else:
+            result = True
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+class Chat:
+    """Один чат: шлёт боту текст и нажатия, отдаёт последний ответ."""
+
+    def __init__(self, loop, app, telegram):
+        self.loop, self.app, self.telegram, self.n = loop, app, telegram, 0
+
+    def _process(self, payload):
+        self.n += 1
+        self.telegram.calls.clear()
+        update = Update.de_json({"update_id": self.n, **payload}, self.app.bot)
+        self.loop.run_until_complete(self.app.process_update(update))
+        out = [p for name, p in self.telegram.calls if name in ("sendMessage", "editMessageText")]
+        return out[-1] if out else None
+
+    def _message(self, text, chat_id):
+        entities = []
+        if text.startswith("/"):
+            entities = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        return {"message_id": self.n + 1, "date": 0, "text": text, "entities": entities,
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": chat_id, "is_bot": False, "first_name": "D"}}
+
+    def say(self, text, chat_id=OWNER):
+        return self._process({"message": self._message(text, chat_id)})
+
+    def edit_old(self, text):
+        return self._process({"edited_message": self._message(text, OWNER)})
+
+    def press(self, data, chat_id=OWNER):
+        assert len(data.encode()) <= 64
+        return self._process({"callback_query": {
+            "id": "1", "chat_instance": "1", "data": data,
+            "from": {"id": chat_id, "is_bot": False, "first_name": "D"},
+            "message": self._message("x", chat_id)}})
+
+    def alert(self):
+        return next(p for name, p in self.telegram.calls if name == "answerCallbackQuery").get("text")
+
+
+def buttons(reply):
+    markup = reply["reply_markup"]
+    if isinstance(markup, str):
+        markup = json.loads(markup)
+    return {b["text"]: b["callback_data"] for row in markup["inline_keyboard"] for b in row}
+
+
+@pytest.fixture
+def chat(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setattr(config, "BOT_TOKEN", "123:fake")
+    monkeypatch.setattr(config, "OWNER_CHAT_ID", OWNER)
+    monkeypatch.setattr(bot, "now", lambda: NOW)
+    db.init_db()
+    loop = asyncio.new_event_loop()
+    telegram = FakeTelegram()
+    app = bot.build_app(telegram)
+    errors = []
+
+    async def collect(update, context):
+        errors.append(context.error)
+
+    app.add_error_handler(collect)
+    loop.run_until_complete(app.initialize())
+    yield Chat(loop, app, telegram)
+    loop.run_until_complete(app.shutdown())
+    loop.close()
+    assert errors == []
+
+
+def deadline(task_id=1):
+    return db.from_iso(db.get_task(task_id)["deadline_at"])
+
+
+def test_quick_add_saves_at_once(chat):
+    reply = chat.say("Сдать <отчёт> завтра 17:00")
+    assert "Сдать &lt;отчёт&gt;" in reply["text"] and "завтра, 17:00" in reply["text"]
+    assert deadline() == datetime(2026, 12, 17, 17, 0, tzinfo=config.TZ)
+    assert "Осталось" in chat.press(buttons(reply)["✅ Верно"])["text"]
+
+
+def test_add_without_date_then_button(chat):
+    reply = chat.say("Купить молоко")
+    assert "Когда дедлайн?" in reply["text"]
+    chat.press(buttons(reply)["Завтра, 23:59"])
+    assert deadline() == datetime(2026, 12, 17, 23, 59, tzinfo=config.TZ)
+
+
+def test_add_without_date_then_text(chat):
+    chat.say("/add Купить молоко")
+    assert "Не понял дату" in chat.say("абракадабра")["text"]
+    chat.say("пятница 10:00")
+    assert deadline() == datetime(2026, 12, 18, 10, 0, tzinfo=config.TZ)
+    assert len(db.list_open_tasks()) == 1
+
+
+def test_new_task_while_waiting_for_date(chat):
+    chat.say("Купить молоко")
+    chat.say("Сдать отчёт завтра")
+    assert [t["title"] for t in db.list_open_tasks()] == ["Купить молоко", "Сдать отчёт"]
+    assert deadline(1) is None
+
+
+def test_past_time_is_not_saved(chat):
+    assert "уже прошло" in chat.say("Отчёт сегодня 10:00")["text"]
+    assert deadline() is None
+
+
+def test_done_without_id_and_undo(chat):
+    chat.say("Отчёт завтра")
+    reply = chat.press(buttons(chat.say("/done"))["✅ Отчёт"])
+    assert "Готово" in reply["text"] and db.get_task(1)["done_at"]
+    chat.press(buttons(reply)["↩️ Вернуть"])
+    assert db.get_task(1)["done_at"] is None
+
+
+def test_hour_and_move(chat):
+    chat.say("Отчёт завтра 17:00")
+    chat.press("hour:1")
+    assert deadline().hour == 18
+    chat.press(buttons(chat.press("move:1"))["Через неделю, 18:00"])
+    assert deadline() == datetime(2026, 12, 23, 18, 0, tzinfo=config.TZ)
+
+
+def test_hour_for_overdue_counts_from_now(chat):
+    db.add_task("Старая", NOW)
+    db.set_deadline(1, NOW - timedelta(days=2), 9)
+    chat.press("hour:1")
+    assert deadline() == NOW + timedelta(hours=1)
+
+
+def test_stale_date_button_warns(chat):
+    chat.say("Отчёт завтра")
+    before = deadline()
+    chat.press(f"set:1:{int((NOW - timedelta(hours=1)).timestamp())}")
+    assert "прошло" in chat.alert() and deadline() == before
+
+
+def test_rename_category_delete(chat):
+    chat.say("Отчёт завтра")
+    chat.press("name:1")
+    assert "Новый отчёт" in chat.say("Новый отчёт")["text"]
+    assert "Учёба" in chat.press(buttons(chat.press("cat:1"))["Учёба"])["text"]
+    chat.press(buttons(chat.press("del:1"))["🗑 Да, удалить"])
+    assert db.get_task(1) is None
+    assert "уже нет" in chat.press("done:1")["text"]
+
+
+def test_categories(chat):
+    chat.say("Отчёт завтра")
+    chat.press("catnew")
+    assert "Спорт" in chat.say("Спорт")["text"]
+    cat = db.find_category("спорт")["id"]
+    chat.press(f"setcat:1:{cat}")
+    chat.press(f"catdel:{cat}")
+    chat.press(f"catdelyes:{cat}")
+    assert db.find_category("Спорт") is None and db.get_task(1)["category_id"] is None
+
+
+def test_menu_and_list(chat):
+    assert kb.MENU_LIST in json.dumps(chat.say("/start")["reply_markup"], ensure_ascii=False)
+    assert "Задач нет" in chat.say(kb.MENU_LIST)["text"]
+    chat.say("Отчёт завтра 10:00")
+    reply = chat.say(kb.MENU_LIST)
+    assert "🔴 Отчёт" in reply["text"] and "#1" not in reply["text"]
+    assert buttons(reply)["🔴 Отчёт"] == "task:1"
+    assert len(db.list_open_tasks()) == 1  # кнопки меню не стали задачами
+
+
+def test_long_list_fits_telegram_limit(chat):
+    for _ in range(45):
+        db.add_task("Щ" * 200, NOW)
+    reply = chat.say("/list")
+    assert len(reply["text"]) < 4096 and "и ещё 15" in reply["text"]
+
+
+def test_yes_is_not_a_task(chat):
+    chat.say("Отчёт завтра")
+    chat.say("Да")
+    chat.edit_old("Отчёт послезавтра")
+    assert len(db.list_open_tasks()) == 1
+
+
+def test_old_commands_still_work(chat):
+    chat.say("Отчёт завтра")
+    chat.say("/edit 1 Доклад")
+    chat.say("/deadline 1 20.12 18:00")
+    chat.say("/setcat 1 работа")
+    task = db.get_task(1)
+    assert (task["title"], task["category"], deadline().day) == ("Доклад", "Работа", 20)
+    chat.say("/done 1")
+    assert db.get_task(1)["done_at"]
+
+
+def test_stranger_is_ignored(chat):
+    chat.say("Отчёт завтра")
+    assert chat.say("Чужая завтра", chat_id=7) is None
+    assert chat.press("delyes:1", chat_id=7) is None
+    assert [t["title"] for t in db.list_open_tasks()] == ["Отчёт"]
+
+
+def test_reminder_and_digest_have_buttons(chat, monkeypatch):
+    chat.say("Отчёт завтра 17:00")
+    monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
+    db.save_reminder_state(1, 3, NOW)
+    chat.telegram.calls.clear()
+
+    class Context:
+        bot = chat.app.bot
+
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
+    assert [list(buttons(p)) for p in sent] == [
+        ["✅ Готово", "⏰ +1 час", "📅 Перенести"], ["📋 К списку"]]
+    chat.telegram.calls.clear()
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    assert chat.telegram.calls == []
+
+
+def test_profile_setup_uploads_avatar_once(chat, tmp_path, monkeypatch):
+    avatar = tmp_path / "a.jpg"
+    avatar.write_bytes(b"\xff\xd8\xff\xe0jpeg")
+    monkeypatch.setattr(bot, "AVATAR", avatar)
+    for expected in (1, 0):
+        chat.telegram.calls.clear()
+        chat.loop.run_until_complete(bot.post_init(chat.app))
+        assert [n for n, _ in chat.telegram.calls].count("setMyProfilePhoto") == expected

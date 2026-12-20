@@ -1,50 +1,61 @@
 """Хафиз — Telegram-бот задач и дедлайнов. Запуск: python bot.py"""
+import hashlib
 import logging
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import escape
+from pathlib import Path
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InputProfilePhotoStatic, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    Defaults,
     MessageHandler,
     filters,
 )
 
 import config
 import db
+import keyboards as kb
 import parsing
 import reminders
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
-# httpx пишет в лог URL запросов, а в них токен бота.
+# httpx пишет в лог URL запросов, а в них токен бота; планировщик — две строки каждую минуту.
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 log = logging.getLogger("hafiz")
 
+AVATAR = Path(__file__).parent / "assets" / "avatar.jpg"
 NO_CATEGORY = "Без категории"
-DATE_HINT = "Примеры: 17.12 · 17.12 18:00 · 17 декабря 18:00 · пятница"
-YES = {"да", "д", "yes", "y", "ок", "ok"}
+MAX_TITLE = 200
+MAX_LISTED = 30
+DATE_HINT = "Например: <i>завтра 18:00</i>, <i>пятница</i>, <i>17.12</i>, <i>17 декабря 9:30</i>"
+NEW_HINT = "Напиши задачу и срок одним сообщением.\nНапример: <i>Сдать отчёт завтра 17:00</i>"
+YES = {"да", "д", "yes", "y", "ок", "ok", "верно"}
 
 HELP = (
-    "/add <название> — новая задача\n"
-    "/list — список задач\n"
-    "/done <id> — выполнено\n"
-    "/edit <id> <название> — переименовать\n"
-    "/deadline <id> <дата> — сменить дедлайн\n"
-    "/delete <id> — удалить\n"
-    "/categories — категории\n"
-    "/addcat <название> · /delcat <название>\n"
-    "/setcat <id> <категория>\n"
-    "/cancel — отменить ввод"
+    "👋 Я <b>Хафиз</b>, помню твои дедлайны.\n\n"
+    "Просто напиши задачу и срок:\n"
+    "<i>Сдать отчёт завтра 17:00</i>\n"
+    "<i>Позвонить в банк в пятницу</i>\n\n"
+    "Напомню за 5, 3 и 1 день, потом за 12, 6, 3 часа, за час и за 30 минут. "
+    "Утром в 9:00 пришлю план на день.\n\n"
+    "Остальное — кнопками внизу 👇"
 )
-
+DESCRIPTION = (
+    "Помню твои дедлайны и напоминаю вовремя.\n\n"
+    "Напиши задачу одним сообщением, например: «Сдать отчёт завтра 17:00»."
+)
+SHORT_DESCRIPTION = "Хафиз помнит твои дедлайны"
 COMMANDS = [
-    ("add", "Новая задача"), ("list", "Список задач"), ("done", "Отметить выполненной"),
-    ("edit", "Переименовать"), ("deadline", "Сменить дедлайн"), ("delete", "Удалить"),
-    ("categories", "Категории"), ("addcat", "Добавить категорию"),
-    ("delcat", "Удалить категорию"), ("setcat", "Назначить категорию"),
-    ("cancel", "Отменить ввод"), ("help", "Справка"),
+    ("list", "Мои задачи"), ("add", "Новая задача"), ("done", "Отметить готовое"),
+    ("categories", "Категории"), ("help", "Как пользоваться"),
 ]
 
 
@@ -52,244 +63,481 @@ def now() -> datetime:
     return datetime.now(config.TZ)
 
 
-def is_yes(text: str) -> bool:
-    return text.strip().lower().strip(".!") in YES
+# ---------- вывод ----------
+
+async def show(update: Update, text: str, markup=None) -> None:
+    """По нажатию кнопки меняет то же сообщение, на текст — отвечает новым."""
+    query = update.callback_query
+    if query is None:
+        await update.effective_message.reply_text(text, reply_markup=markup)
+        return
+    try:
+        await query.edit_message_text(text, reply_markup=markup)
+    except BadRequest as error:
+        if "not modified" in str(error).lower():
+            return
+        # Старое сообщение нельзя изменить — отправляем новое.
+        await update.effective_chat.send_message(text, reply_markup=markup)
 
 
-async def reply(update: Update, text: str) -> None:
-    await update.effective_message.reply_text(text)
+def card_text(task) -> str:
+    deadline = db.from_iso(task["deadline_at"])
+    current = now()
+    lines = [f"📌 <b>{escape(task['title'])}</b>"]
+    if deadline is None:
+        lines.append("📅 Без дедлайна, напоминать не буду")
+    else:
+        lines.append(f"📅 {parsing.format_when(deadline, current)}")
+        left = deadline - current
+        lines.append(f"{parsing.urgency(deadline, current)} " + (
+            "Просрочено" if left <= timedelta(0) else f"Осталось {parsing.format_remaining(left)}"
+        ))
+    lines.append(f"📁 {escape(task['category'] or NO_CATEGORY)}")
+    return "\n".join(lines)
 
 
-async def get_task_from_args(update: Update, context: ContextTypes.DEFAULT_TYPE, usage: str):
-    """Берёт id из первого аргумента. Возвращает (row, остальные аргументы) или (None, None)."""
-    if not context.args or not context.args[0].lstrip("#").isdigit():
-        await reply(update, f"Формат: {usage}")
-        return None, None
-    task_id = int(context.args[0].lstrip("#"))
+async def show_card(update: Update, task_id: int, header: str = "", confirm: bool = False) -> None:
+    task = db.get_task(task_id)
+    markup = (
+        kb.confirm_date(task_id) if confirm else kb.card(task_id, task["deadline_at"] is not None)
+    )
+    await show(update, (f"{header}\n\n" if header else "") + card_text(task), markup)
+
+
+def sorted_open_tasks() -> list:
+    far = datetime.max.replace(tzinfo=config.TZ)
+    return sorted(db.list_open_tasks(), key=lambda t: db.from_iso(t["deadline_at"]) or far)
+
+
+async def show_list(update: Update) -> None:
+    tasks = sorted_open_tasks()
+    if not tasks:
+        await show(update, f"🎉 Задач нет.\n\n{NEW_HINT}")
+        return
+    current = now()
+    listed = tasks[:MAX_LISTED]
+    groups: dict[str, list] = defaultdict(list)
+    for t in listed:
+        groups[t["category"] or NO_CATEGORY].append(t)
+    names = sorted(groups, key=lambda n: (n == NO_CATEGORY, n.casefold()))
+
+    blocks = [f"📋 <b>Мои задачи: {len(tasks)}</b>"]
+    buttons = []
+    for name in names:
+        lines = [f"📁 <b>{escape(parsing.shorten(name, 40))}</b>"]
+        for t in groups[name]:
+            deadline = db.from_iso(t["deadline_at"])
+            mark = parsing.urgency(deadline, current)
+            if deadline is None:
+                when = "без дедлайна"
+            else:
+                when = parsing.format_when(deadline, current)
+                left = parsing.format_remaining(deadline - current)
+                when += f" · {left}"
+            lines.append(f"{mark} {escape(parsing.shorten(t['title'], 50))}\n      <i>{when}</i>")
+            buttons.append((t["id"], f"{mark} {t['title']}"))
+        blocks.append("\n".join(lines))
+    if len(tasks) > MAX_LISTED:
+        blocks.append(f"…и ещё {len(tasks) - MAX_LISTED}")
+    blocks.append("Нажми на задачу, чтобы изменить её 👇")
+    await show(update, "\n\n".join(blocks), kb.tasks(buttons, "task"))
+
+
+async def show_done_picker(update: Update) -> None:
+    tasks = sorted_open_tasks()
+    if not tasks:
+        await show(update, "🎉 Задач нет.")
+        return
+    await show(update, "Что готово?", kb.tasks([(t["id"], f"✅ {t['title']}") for t in tasks], "done"))
+
+
+async def show_categories(update: Update, header: str = "") -> None:
+    cats = db.list_categories()
+    text = "📁 <b>Категории</b>\n" + ("\n".join(f"• {escape(c['name'])}" for c in cats) or "Пока пусто.")
+    await show(update, (f"{header}\n\n" if header else "") + text, kb.categories(cats))
+
+
+# ---------- действия ----------
+
+def apply_deadline(task_id: int, deadline: datetime) -> None:
+    db.set_deadline(task_id, deadline, reminders.initial_stage(deadline, now()))
+
+
+async def create_task(update: Update, context, text: str) -> None:
+    """«Сдать отчёт завтра 17:00» → задача с дедлайном и карточка для проверки."""
+    context.user_data.pop("pending", None)
+    title, deadline = parsing.split_task(text, now())
+    if not title:
+        await show(update, f"Вижу дату, но не вижу задачу.\n{NEW_HINT}")
+        return
+    if len(title) > MAX_TITLE:
+        await show(update, f"Слишком длинное название, максимум {MAX_TITLE} символов.")
+        return
+
+    task_id = db.add_task(title, now())
+    if deadline is not None and deadline > now():
+        apply_deadline(task_id, deadline)
+        await show_card(update, task_id, "Записал. Всё верно?", confirm=True)
+        return
+
+    question = "Это время уже прошло. Когда дедлайн?" if deadline else "Когда дедлайн?"
+    context.user_data["pending"] = {"kind": "date", "id": task_id}
+    await show(
+        update, f"📌 <b>{escape(title)}</b>\n{question}\n\nВыбери или напиши. {DATE_HINT}",
+        kb.dates(task_id, None, now()),
+    )
+
+
+async def change_date(update: Update, context, task_id: int, text: str) -> None:
+    deadline = parsing.parse_deadline(text, now())
+    if deadline is None or deadline <= now():
+        problem = "Не понял дату." if deadline is None else "Это время уже прошло."
+        await show(update, f"{problem} {DATE_HINT}", kb.back_to_task(task_id))
+        return
+    context.user_data.pop("pending", None)
+    apply_deadline(task_id, deadline)
+    await show_card(update, task_id, "Записал дедлайн. Всё верно?", confirm=True)
+
+
+async def add_category(update: Update, name: str) -> bool:
+    if len(name) > 40:
+        await show(update, "Слишком длинное название, максимум 40 символов.", kb.back_to_categories())
+        return False
+    if name.casefold() == NO_CATEGORY.casefold() or db.find_category(name):
+        await show(update, "Такая категория уже есть.", kb.back_to_categories())
+        return False
+    db.add_category(name)
+    await show_categories(update, f"➕ Добавил: {escape(name)}")
+    return True
+
+
+async def mark_done(update: Update, task) -> None:
+    db.set_done(task["id"], now())
+    await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>", kb.done(task["id"]))
+
+
+# ---------- кнопки ----------
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if update.effective_chat is None or update.effective_chat.id != config.OWNER_CHAT_ID:
+        return
+    action, *args = query.data.split(":")
+    context.user_data.pop("pending", None)  # любое нажатие отменяет ожидание текста
+    alert = None
+    try:
+        alert = await handle_button(update, context, action, [int(a) for a in args])
+    finally:
+        try:
+            await query.answer(alert, show_alert=bool(alert))
+        except BadRequest:
+            pass  # нажатие устарело: бот был выключен
+
+
+async def handle_button(update: Update, context, action: str, args: list[int]) -> str | None:
+    """Возвращает текст всплывающего предупреждения или None."""
+    if action == "list":
+        await show_list(update)
+    elif action == "pickdone":
+        await show_done_picker(update)
+    elif action == "cats":
+        await show_categories(update)
+    elif action == "catnew":
+        context.user_data["pending"] = {"kind": "category"}
+        await show(update, "Как назвать категорию?", kb.back_to_categories())
+    elif action in ("catdel", "catdelyes"):
+        return await handle_category_delete(update, args[0], confirmed=action == "catdelyes")
+    else:
+        return await handle_task_button(update, context, action, args)
+    return None
+
+
+async def handle_category_delete(update: Update, category_id: int, confirmed: bool) -> None:
+    cat = db.get_category(category_id)
+    if cat is None:
+        await show_categories(update)
+    elif confirmed:
+        moved = db.delete_category(category_id)
+        note = f" Задач перенёс в «{NO_CATEGORY}»: {moved}." if moved else ""
+        await show_categories(update, f"🗑 Удалил: {escape(cat['name'])}.{note}")
+    else:
+        await show(
+            update, f"Удалить категорию «{escape(cat['name'])}»?\nЗадачи из неё останутся.",
+            kb.confirm_category_delete(category_id),
+        )
+
+
+async def handle_task_button(update: Update, context, action: str, args: list[int]) -> str | None:
+    task_id = args[0]
     task = db.get_task(task_id)
     if task is None:
-        await reply(update, f"Задачи #{task_id} нет.")
-        return None, None
-    return task, context.args[1:]
+        await show(update, "Этой задачи уже нет.", kb.to_list())
+        return None
+    if action == "undo":
+        db.reopen_task(task_id)
+        await show_card(update, task_id, "↩️ Вернул в список")
+        return None
+    if action == "delyes":
+        db.delete_task(task_id)
+        await show(update, f"🗑 Удалил: {escape(task['title'])}", kb.to_list())
+        return None
+    if task["done_at"]:
+        await show(update, f"✅ Уже готово: <s>{escape(task['title'])}</s>", kb.done(task_id))
+        return None
+
+    deadline = db.from_iso(task["deadline_at"])
+    if action == "task":
+        await show_card(update, task_id)
+    elif action == "done":
+        await mark_done(update, task)
+    elif action == "hour":
+        # Просроченной задаче даём час от текущего момента, а не от старого дедлайна.
+        new = max(deadline or now(), now()) + timedelta(hours=1)
+        apply_deadline(task_id, new)
+        await show_card(update, task_id, "⏰ Дедлайн сдвинут на час")
+    elif action == "move":
+        context.user_data["pending"] = {"kind": "date", "id": task_id}
+        await show(
+            update, f"📌 <b>{escape(task['title'])}</b>\nКогда дедлайн?\n\nВыбери или напиши. {DATE_HINT}",
+            kb.dates(task_id, deadline, now()),
+        )
+    elif action == "set":
+        new = datetime.fromtimestamp(args[1], config.TZ)
+        if new <= now():
+            return "Это время уже прошло, выбери другое."
+        apply_deadline(task_id, new)
+        await show_card(update, task_id, "✅ Дедлайн записан")
+    elif action == "cat":
+        await show(
+            update, f"📌 <b>{escape(task['title'])}</b>\nВ какую категорию?",
+            kb.choose_category(task_id, db.list_categories()),
+        )
+    elif action == "setcat":
+        if args[1] and db.get_category(args[1]) is None:
+            return "Этой категории уже нет."
+        db.set_task_category(task_id, args[1] or None)
+        await show_card(update, task_id)
+    elif action == "name":
+        context.user_data["pending"] = {"kind": "name", "id": task_id}
+        await show(
+            update, f"Сейчас: <b>{escape(task['title'])}</b>\nНапиши новое название.",
+            kb.back_to_task(task_id),
+        )
+    elif action == "del":
+        await show(update, f"Удалить «{escape(task['title'])}»?", kb.confirm_delete(task_id))
+    return None
 
 
-# ---------- дедлайн: ввод и подтверждение ----------
+# ---------- текст ----------
 
-async def propose_deadline(update: Update, context, task_id: int, text: str) -> None:
-    dt = parsing.parse_deadline(text, now())
-    if dt is None:
-        context.user_data["pending"] = {"kind": "deadline_input", "task_id": task_id}
-        await reply(update, f"Не понял дату. {DATE_HINT}")
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = update.effective_message.text.strip()
+    if text in (kb.MENU_LIST, kb.MENU_NEW, kb.MENU_CATS):
+        context.user_data.pop("pending", None)
+        if text == kb.MENU_LIST:
+            await show_list(update)
+        elif text == kb.MENU_CATS:
+            await show_categories(update)
+        else:
+            await show(update, NEW_HINT)
         return
-    if dt <= now():
-        context.user_data["pending"] = {"kind": "deadline_input", "task_id": task_id}
-        await reply(update, f"{parsing.format_dt(dt, now())} уже прошло. Введите другую дату.")
-        return
-    context.user_data["pending"] = {
-        "kind": "deadline_confirm", "task_id": task_id, "deadline": db.to_iso(dt),
-    }
-    await reply(update, f"Дедлайн: {parsing.format_dt(dt, now())}. Верно? «да» или введите заново.")
 
-
-async def apply_deadline(update: Update, context, pending: dict) -> None:
-    context.user_data.pop("pending", None)
-    deadline = db.from_iso(pending["deadline"])
-    stage = reminders.initial_stage(deadline, now())
-    if not db.set_deadline(pending["task_id"], deadline, stage):
-        await reply(update, "Задача уже удалена.")
+    pending = context.user_data.get("pending")
+    if pending is None:
+        if text.lower().strip(".!") in YES:
+            await show(update, "👍")  # привычка подтверждать дату словом «да»
+            return
+        await create_task(update, context, text)
         return
-    await reply(update, f"✅ #{pending['task_id']}: дедлайн {parsing.format_dt(deadline, now())}")
+
+    if pending["kind"] == "category":
+        if await add_category(update, " ".join(text.split())):
+            context.user_data.pop("pending", None)
+        return
+
+    task_id = pending["id"]
+    if db.get_task(task_id) is None:
+        context.user_data.pop("pending", None)
+        await show(update, "Этой задачи уже нет.", kb.to_list())
+        return
+    if pending["kind"] == "name":
+        title = " ".join(text.split())
+        if len(title) > MAX_TITLE:
+            await show(update, f"Слишком длинно, максимум {MAX_TITLE} символов.", kb.back_to_task(task_id))
+            return
+        context.user_data.pop("pending", None)
+        db.rename_task(task_id, title)
+        await show_card(update, task_id, "✏️ Переименовал")
+        return
+
+    # Ждём дату, но пришла новая задача со сроком — записываем её.
+    title, deadline = parsing.split_task(text, now())
+    if title and deadline is not None:
+        await create_task(update, context, text)
+        return
+    await change_date(update, context, task_id, text)
 
 
 # ---------- команды ----------
+# Кнопки закрывают всё, но команды из первой версии продолжают работать.
+
+async def task_from_args(update: Update, context):
+    """Задача по номеру из первого аргумента; без номера показывает список кнопками."""
+    context.user_data.pop("pending", None)
+    raw = context.args[0].lstrip("#") if context.args else ""
+    if not (raw.isascii() and raw.isdigit()):
+        await show_list(update)
+        return None
+    task = db.get_task(int(raw)) if len(raw) < 10 else None
+    if task is None:
+        await show(update, "Такой задачи нет.", kb.to_list())
+    elif task["done_at"]:
+        await show(update, f"✅ Уже готово: <s>{escape(task['title'])}</s>", kb.done(task["id"]))
+        return None
+    return task
+
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await reply(update, HELP)
+    context.user_data.pop("pending", None)
+    await show(update, HELP, kb.menu())
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
-    await reply(update, "Отменено.")
+    await show(update, "Отменено.", kb.menu())
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    title = " ".join(context.args).strip()
-    if not title:
-        await reply(update, "Формат: /add <название>")
-        return
-    task_id = db.add_task(title, now())
-    context.user_data["pending"] = {"kind": "deadline_input", "task_id": task_id}
-    await reply(update, f"#{task_id} {title}\nДедлайн? {DATE_HINT}")
+    text = " ".join(context.args)
+    if text:
+        await create_task(update, context, text)
+    else:
+        context.user_data.pop("pending", None)
+        await show(update, NEW_HINT)
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    tasks = db.list_open_tasks()
-    if not tasks:
-        await reply(update, "Задач нет.")
-        return
-    current = now()
-    groups: dict[str, list] = defaultdict(list)
-    for t in tasks:
-        groups[t["category"] or NO_CATEGORY].append(t)
-
-    far = datetime.max.replace(tzinfo=config.TZ)
-    names = sorted((n for n in groups if n != NO_CATEGORY), key=str.casefold)
-    if NO_CATEGORY in groups:
-        names.append(NO_CATEGORY)
-
-    blocks = []
-    for name in names:
-        lines = [f"📁 {name}"]
-        for t in sorted(groups[name], key=lambda r: db.from_iso(r["deadline_at"]) or far):
-            deadline = db.from_iso(t["deadline_at"])
-            if deadline is None:
-                when = "без дедлайна"
-            else:
-                left = parsing.format_remaining(deadline - current)
-                when = f"{parsing.format_dt(deadline, current)} ({left})"
-            lines.append(f"#{t['id']} {t['title']} — {when}")
-        blocks.append("\n".join(lines))
-    await reply(update, "\n\n".join(blocks))
+    context.user_data.pop("pending", None)
+    await show_list(update)
 
 
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task, _ = await get_task_from_args(update, context, "/done <id>")
-    if task is None:
+    if not context.args:
+        context.user_data.pop("pending", None)
+        await show_done_picker(update)
         return
-    if db.set_done(task["id"], now()):
-        await reply(update, f"✅ Готово: {task['title']}")
-    else:
-        await reply(update, "Уже выполнена.")
+    if task := await task_from_args(update, context):
+        await mark_done(update, task)
 
 
 async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task, rest = await get_task_from_args(update, context, "/edit <id> <новое название>")
-    if task is None:
-        return
-    title = " ".join(rest).strip()
-    if not title:
-        await reply(update, "Формат: /edit <id> <новое название>")
-        return
-    db.rename_task(task["id"], title)
-    await reply(update, f"✏️ #{task['id']}: {title}")
+    if task := await task_from_args(update, context):
+        title = " ".join(context.args[1:])
+        if title and len(title) <= MAX_TITLE:
+            db.rename_task(task["id"], title)
+        await show_card(update, task["id"])
 
 
 async def cmd_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task, rest = await get_task_from_args(update, context, "/deadline <id> <дата>")
-    if task is None:
-        return
-    if task["done_at"]:
-        await reply(update, "Задача уже выполнена.")
-        return
-    text = " ".join(rest).strip()
-    if not text:
-        context.user_data["pending"] = {"kind": "deadline_input", "task_id": task["id"]}
-        await reply(update, f"Новый дедлайн для #{task['id']}? {DATE_HINT}")
-        return
-    await propose_deadline(update, context, task["id"], text)
+    if task := await task_from_args(update, context):
+        if len(context.args) > 1:
+            await change_date(update, context, task["id"], " ".join(context.args[1:]))
+        else:
+            await show_card(update, task["id"])
 
 
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task, _ = await get_task_from_args(update, context, "/delete <id>")
-    if task is None:
-        return
-    context.user_data["pending"] = {"kind": "delete_confirm", "task_id": task["id"]}
-    await reply(update, f"Удалить #{task['id']} {task['title']}? «да» / «нет»")
-
-
-async def cmd_categories(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    cats = db.list_categories()
-    await reply(update, "\n".join(c["name"] for c in cats) if cats else "Категорий нет.")
-
-
-async def cmd_addcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    name = " ".join(context.args).strip()
-    if not name:
-        await reply(update, "Формат: /addcat <название>")
-        return
-    if name.casefold() == NO_CATEGORY.casefold() or db.find_category(name):
-        await reply(update, "Такая категория уже есть.")
-        return
-    db.add_category(name)
-    await reply(update, f"➕ {name}")
-
-
-async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    name = " ".join(context.args).strip()
-    if not name:
-        await reply(update, "Формат: /delcat <название>")
-        return
-    cat = db.find_category(name)
-    if cat is None:
-        await reply(update, "Нет такой категории.")
-        return
-    moved = db.delete_category(cat["id"])
-    suffix = f" Задач в «{NO_CATEGORY}»: {moved}." if moved else ""
-    await reply(update, f"🗑 {cat['name']} удалена.{suffix}")
+    if task := await task_from_args(update, context):
+        await show(update, f"Удалить «{escape(task['title'])}»?", kb.confirm_delete(task["id"]))
 
 
 async def cmd_setcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task, rest = await get_task_from_args(update, context, "/setcat <id> <категория>")
-    if task is None:
-        return
-    name = " ".join(rest).strip()
-    if not name:
-        await reply(update, "Формат: /setcat <id> <категория>")
-        return
-    if name in ("-", "—") or name.casefold() == NO_CATEGORY.casefold():
-        db.set_task_category(task["id"], None)
-        await reply(update, f"#{task['id']} → {NO_CATEGORY}")
-        return
-    cat = db.find_category(name)
+    if task := await task_from_args(update, context):
+        cat = db.find_category(" ".join(context.args[1:]))
+        if cat is None:
+            await show(update, "В какую категорию?", kb.choose_category(task["id"], db.list_categories()))
+            return
+        db.set_task_category(task["id"], cat["id"])
+        await show_card(update, task["id"])
+
+
+async def cmd_categories(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await show_categories(update)
+
+
+async def cmd_addcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.args:
+        await add_category(update, " ".join(context.args))
+    else:
+        await cmd_categories(update, context)
+
+
+async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cat = db.find_category(" ".join(context.args))
     if cat is None:
-        await reply(update, "Нет такой категории. /categories")
-        return
-    db.set_task_category(task["id"], cat["id"])
-    await reply(update, f"#{task['id']} → {cat['name']}")
-
-
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обычный текст — ответ на вопрос бота (дата или «да»)."""
-    pending = context.user_data.get("pending")
-    text = update.effective_message.text.strip()
-    if not pending:
-        await reply(update, "Не понял. /help")
-        return
-
-    if pending["kind"] == "delete_confirm":
-        context.user_data.pop("pending", None)
-        if is_yes(text) and db.delete_task(pending["task_id"]):
-            await reply(update, "🗑 Удалено.")
-        else:
-            await reply(update, "Не удаляю.")
-        return
-
-    if pending["kind"] == "deadline_confirm" and is_yes(text):
-        await apply_deadline(update, context, pending)
-        return
-
-    await propose_deadline(update, context, pending["task_id"], text)
+        await cmd_categories(update, context)
+    else:
+        await handle_category_delete(update, cat["id"], confirmed=False)
 
 
 # ---------- фон и запуск ----------
 
 async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    async def send(text: str) -> None:
-        await context.bot.send_message(chat_id=config.OWNER_CHAT_ID, text=text)
+    async def send_reminder(reminder: reminders.Reminder) -> None:
+        await context.bot.send_message(
+            config.OWNER_CHAT_ID, reminder.text, reply_markup=kb.reminder(reminder.task_id)
+        )
 
-    await reminders.check_and_send(now(), send)
+    async def send_digest(text: str) -> None:
+        await context.bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=kb.to_list())
+
+    await reminders.check_and_send(now(), send_reminder)
+    await reminders.check_digest(now(), send_digest)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Ошибка при обработке обновления", exc_info=context.error)
 
 
+async def set_avatar(app: Application) -> None:
+    """Ставит аватарку, только если файл изменился с прошлого раза."""
+    if not AVATAR.exists():
+        return
+    data = AVATAR.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if db.get_meta("avatar") == digest:
+        return
+    await app.bot.set_my_profile_photo(InputProfilePhotoStatic(data))
+    db.set_meta("avatar", digest)
+
+
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
+    """Оформление профиля. Если Telegram откажет, бот всё равно запустится."""
+    steps = (
+        lambda: app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS]),
+        lambda: app.bot.set_my_description(DESCRIPTION),
+        lambda: app.bot.set_my_short_description(SHORT_DESCRIPTION),
+        lambda: set_avatar(app),
+    )
+    for step in steps:
+        try:
+            await step()
+        except TelegramError as error:
+            log.warning("Не удалось обновить профиль бота: %s", error)
 
 
-def build_app() -> Application:
-    app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+def build_app(request=None) -> Application:
+    """request подменяется в тестах, чтобы не ходить в Telegram."""
+    builder = (
+        Application.builder()
+        .token(config.BOT_TOKEN)
+        .defaults(Defaults(parse_mode=ParseMode.HTML))
+        .post_init(post_init)
+    )
+    if request is not None:
+        builder = builder.request(request)
+    app = builder.build()
     owner = filters.Chat(chat_id=config.OWNER_CHAT_ID)
 
     handlers = {
@@ -298,9 +546,11 @@ def build_app() -> Application:
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
     }
+    new_message = filters.UpdateType.MESSAGE  # правка старого сообщения не создаёт задачу
     for name, func in handlers.items():
-        app.add_handler(CommandHandler(name, func, filters=owner))
-    app.add_handler(MessageHandler(owner & filters.TEXT & ~filters.COMMAND, on_text))
+        app.add_handler(CommandHandler(name, func, filters=owner & new_message))
+    app.add_handler(MessageHandler(owner & new_message & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
 
     if app.job_queue is None:

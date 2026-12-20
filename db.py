@@ -115,6 +115,12 @@ def set_done(task_id: int, now: datetime) -> bool:
         return cur.rowcount > 0
 
 
+def reopen_task(task_id: int) -> bool:
+    with _connect() as conn:
+        cur = conn.execute("UPDATE tasks SET done_at = NULL WHERE id = ?", (task_id,))
+        return cur.rowcount > 0
+
+
 def rename_task(task_id: int, title: str) -> bool:
     with _connect() as conn:
         cur = conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (title, task_id))
@@ -153,6 +159,19 @@ def set_task_category(task_id: int, category_id: int | None) -> bool:
         return cur.rowcount > 0
 
 
+# ---------- служебные значения ----------
+
+def get_meta(key: str) -> str | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+
+def set_meta(key: str, value: str) -> None:
+    with _connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+
 # ---------- категории ----------
 
 def list_categories() -> list[sqlite3.Row]:
@@ -164,6 +183,10 @@ def find_category(name: str) -> sqlite3.Row | None:
     """Поиск без учёта регистра (SQLite NOCASE не понимает кириллицу)."""
     key = name.strip().casefold()
     return next((c for c in list_categories() if c["name"].casefold() == key), None)
+
+
+def get_category(category_id: int) -> sqlite3.Row | None:
+    return next((c for c in list_categories() if c["id"] == category_id), None)
 
 
 def add_category(name: str) -> int:
