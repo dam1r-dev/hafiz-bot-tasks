@@ -254,7 +254,7 @@ def test_reminder_and_digest_have_buttons(chat, monkeypatch):
     chat.loop.run_until_complete(bot.reminder_job(Context))
     sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
     assert [list(buttons(p)) for p in sent] == [
-        ["✅ Готово", "⏰ +1 ч", "📅 Дата"], ["📋 К списку"]]
+        ["✅ Готово", "⏰ +1 ч", "📅 Дата"], ["☀️ Открыть «Сегодня»"]]
     chat.telegram.calls.clear()
     chat.loop.run_until_complete(bot.reminder_job(Context))
     assert chat.telegram.calls == []

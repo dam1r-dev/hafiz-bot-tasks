@@ -56,6 +56,7 @@ HELP = (
     "Для повторяющихся дел назови дни:\n"
     "<i>Таджвид каждый день 20:00</i>\n"
     "<i>Тренировка пн, ср, пт 19:00</i>\n\n"
+    "«☀️ Сегодня» — всё, что нужно сделать сегодня.\n"
     "Остальное — кнопками внизу 👇"
 )
 DESCRIPTION = (
@@ -64,7 +65,7 @@ DESCRIPTION = (
 )
 SHORT_DESCRIPTION = "Хафиз помнит твои дедлайны"
 COMMANDS = [
-    ("list", "Мои задачи"), ("schedule", "Расписание"), ("add", "Новая задача"), ("done", "Отметить готовое"),
+    ("today", "Что сегодня"), ("list", "Мои задачи"), ("schedule", "Расписание"), ("add", "Новая задача"), ("done", "Отметить готовое"),
     ("categories", "Категории"), ("help", "Как пользоваться"),
 ]
 
@@ -228,6 +229,70 @@ async def add_category(update: Update, name: str) -> bool:
 async def mark_done(update: Update, task) -> None:
     db.set_done(task["id"], now())
     await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>", kb.done(task["id"]))
+
+
+# ---------- сегодня ----------
+
+async def show_today(update: Update, header: str = "") -> None:
+    """Расписание и задачи на сегодня одним списком по времени."""
+    current = now()
+    today = current.date()
+    day_start = datetime.combine(today, time(0), tzinfo=config.TZ)
+    day_end = day_start + timedelta(days=1)
+    # (время, порядок, строка, кнопка или None)
+    plan: list[tuple[time, int, str, tuple[str, str] | None]] = []
+    overdue, buttons = [], []
+
+    for habit in habits.all_habits():
+        if not habit.ready or habit.paused or today.weekday() not in habit.days:
+            continue
+        mark = habits.marks_of(habit.id).get(today)
+        status = mark.status if mark else None
+        line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 50))}"
+        if status in ("done", "skipped"):
+            plan.append((habit.at, 1, f"{habits.MARKS[status]} <s>{line}</s>", None))
+        else:
+            button = (f"{habit.at:%H:%M} {habit.title}", f"t_h:{habit.id}:{today.toordinal()}")
+            plan.append((habit.at, 0, f"🔁 {line}", button))
+
+    for task in db.list_open_tasks():
+        deadline = db.from_iso(task["deadline_at"])
+        if deadline is None or deadline >= day_end:
+            continue
+        title = escape(parsing.shorten(task["title"], 50))
+        button = (task["title"], f"t_t:{task['id']}")
+        if deadline <= current:
+            overdue.append((deadline, f"‼️ {title} · {parsing.format_when(deadline, current)}", button))
+        else:
+            plan.append((deadline.time(), 0, f"📌 {deadline:%H:%M} {title}",
+                         (f"{deadline:%H:%M} {task['title']}", button[1])))
+    for task in db.tasks_done_between(day_start, day_end):
+        deadline = db.from_iso(task["deadline_at"])
+        at = deadline.time() if deadline and deadline.date() == today else time(23, 59, 59)
+        prefix = f"{deadline:%H:%M} " if at.second == 0 else ""
+        plan.append((at, 1, f"✅ <s>{prefix}{escape(parsing.shorten(task['title'], 50))}</s>", None))
+
+    overdue.sort(key=lambda o: o[0])
+    plan.sort(key=lambda p: (p[0], p[1]))
+    buttons = [o[2] for o in overdue] + [p[3] for p in plan if p[3]]
+    done = sum(1 for p in plan if p[3] is None)
+    total = len(plan) + len(overdue)
+
+    title = f"☀️ <b>Сегодня, {parsing.format_dt(current).rsplit(',', 1)[0]}</b>"
+    blocks = [f"{header}\n\n{title}" if header else title]
+    if not total:
+        blocks.append(f"На сегодня ничего нет 🎉\n\n{NEW_HINT}")
+        await show(update, "\n\n".join(blocks), kb.today([]))
+        return
+    if overdue:
+        blocks.append("<b>Просрочено</b>\n" + "\n".join(o[1] for o in overdue))
+    if plan:
+        blocks.append("\n".join(p[2] for p in plan))
+    if done == total:
+        blocks.append("Всё сделано, машаАллах! 🎉")
+    else:
+        blocks.append(f"Сделано {done} из {total}. Отметить 👇")
+    await show(update, "\n\n".join(blocks), kb.today(buttons))
 
 
 # ---------- расписание ----------
@@ -471,6 +536,18 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
     """Возвращает текст всплывающего предупреждения или None."""
     if action == "list":
         await show_list(update)
+    elif action == "today":
+        await show_today(update)
+    elif action == "t_h":
+        habit = habits.get(args[0])
+        if habit is not None:
+            db.mark_habit(habit.id, date.fromordinal(args[1]), "done")
+        await show_today(update, f"✅ {escape(habit.title)}" if habit else "Этого дела уже нет.")
+    elif action == "t_t":
+        task = db.get_task(args[0])
+        if task is not None:
+            db.set_done(task["id"], now())
+        await show_today(update, f"✅ {escape(task['title'])}" if task else "Этой задачи уже нет.")
     elif action == "pickdone":
         await show_done_picker(update)
     elif action == "cats":
@@ -577,9 +654,11 @@ async def handle_task_button(update: Update, context, action: str, args: list[in
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text.strip()
-    if text in (kb.MENU_LIST, kb.MENU_HABITS, kb.MENU_NEW, kb.MENU_CATS):
+    if text in (kb.MENU_TODAY, kb.MENU_LIST, kb.MENU_HABITS, kb.MENU_NEW, kb.MENU_CATS):
         context.user_data.pop("pending", None)
-        if text == kb.MENU_LIST:
+        if text == kb.MENU_TODAY:
+            await show_today(update)
+        elif text == kb.MENU_LIST:
             await show_list(update)
         elif text == kb.MENU_HABITS:
             await show_habits(update)
@@ -675,6 +754,11 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_list(update)
 
 
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await show_today(update)
+
+
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
     await show_habits(update)
@@ -768,7 +852,7 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     async def send_digest(text: str) -> None:
-        await send_replacing(bot_, "msg:digest", text, kb.to_list())
+        await send_replacing(bot_, "msg:digest", text, kb.to_today())
 
     async def send_weekly(text: str) -> None:
         await bot_.send_message(config.OWNER_CHAT_ID, text)
@@ -830,7 +914,7 @@ def build_app(request=None) -> Application:
 
     handlers = {
         "start": cmd_help, "help": cmd_help, "cancel": cmd_cancel, "add": cmd_add,
-        "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
+        "today": cmd_today, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
     }

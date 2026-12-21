@@ -116,6 +116,15 @@ def list_open_tasks() -> list[sqlite3.Row]:
         ).fetchall()
 
 
+def tasks_done_between(start: datetime, end: datetime) -> list[sqlite3.Row]:
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT {_TASK_COLUMNS} FROM tasks t "
+            "LEFT JOIN categories c ON c.id = t.category_id WHERE t.done_at IS NOT NULL"
+        ).fetchall()
+    return [r for r in rows if start <= from_iso(r["done_at"]) < end]
+
+
 def tasks_for_reminders() -> list[sqlite3.Row]:
     with _connect() as conn:
         return conn.execute(

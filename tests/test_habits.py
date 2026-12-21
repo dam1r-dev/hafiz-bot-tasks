@@ -277,3 +277,32 @@ def test_chat_stats(chat):  # noqa: F811
     assert "Таджвид" in text and "🟡 1/2" in text and "50%" in text
     assert "Неделя: 1/2 · 30 дней: 50%" in chat.press("habit:1")["text"]
     assert buttons(chat.press("habits"))["📊 Статистика"] == "hstats"
+
+
+# ---------- сегодня ----------
+
+def test_chat_today(chat):  # noqa: F811
+    assert "ничего нет" in chat.say(kb.MENU_TODAY)["text"]
+    chat.say("Таджвид каждый день 20:00\nТренировка пн, ср, пт 19:00\nАзкары каждый день 7:00")
+    chat.say("Ифтар сегодня 16:23")
+    chat.say("Отчёт завтра 10:00")  # не сегодня — не показывается
+    db.add_task("Старое", NOW)
+    db.set_deadline(3, NOW - timedelta(days=1), 9)
+    db.mark_habit(3, NOW.date(), "done")
+
+    reply = chat.say(kb.MENU_TODAY)
+    text = reply["text"]
+    assert "Отчёт" not in text and "Сделано 1 из 5" in text
+    assert text.index("‼️ Старое") < text.index("✅ <s>07:00 Азкары</s>") \
+        < text.index("📌 16:23 Ифтар") < text.index("🔁 19:00 Тренировка") < text.index("🔁 20:00 Таджвид")
+    marks = list(buttons(reply))
+    assert marks[:4] == ["✅ Старое", "✅ 16:23 Ифтар", "✅ 19:00 Тренировка", "✅ 20:00 Таджвид"]
+
+    reply = chat.press(buttons(reply)["✅ 19:00 Тренировка"])
+    assert "✅ <s>19:00 Тренировка</s>" in reply["text"] and "Сделано 2 из 5" in reply["text"]
+    reply = chat.press(buttons(reply)["✅ 16:23 Ифтар"])
+    assert "✅ <s>16:23 Ифтар</s>" in reply["text"] and db.get_task(1)["done_at"]
+    for label in ("✅ Старое", "✅ 20:00 Таджвид"):
+        reply = chat.press(buttons(reply)[label])
+    assert "Всё сделано" in reply["text"]
+    assert list(buttons(reply)) == ["📋 Задачи", "🔁 Расписание"]

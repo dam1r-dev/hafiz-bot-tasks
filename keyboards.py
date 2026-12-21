@@ -8,6 +8,7 @@ from telegram import ReplyKeyboardMarkup
 import parsing
 from config import TZ
 
+MENU_TODAY = "☀️ Сегодня"
 MENU_LIST = "📋 Мои задачи"
 MENU_HABITS = "🔁 Расписание"
 MENU_NEW = "➕ Новая"
@@ -18,7 +19,7 @@ MAX_TASK_BUTTONS = 30
 
 def menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[MENU_LIST, MENU_HABITS], [MENU_NEW, MENU_CATS]], resize_keyboard=True, is_persistent=True
+        [[MENU_TODAY], [MENU_LIST, MENU_HABITS], [MENU_NEW, MENU_CATS]], resize_keyboard=True, is_persistent=True
     )
 
 
@@ -220,3 +221,16 @@ def back_to_habit(habit_id: int) -> Markup:
 
 def to_habits() -> Markup:
     return Markup([[Button("🔁 К расписанию", callback_data="habits")]])
+
+
+def today(items: list[tuple[str, str]]) -> Markup:
+    """items: (подпись, callback_data) для ещё не сделанного."""
+    rows = [[Button(parsing.shorten(f"✅ {label}", 50), callback_data=data)]
+            for label, data in items[:MAX_TASK_BUTTONS]]
+    rows.append([Button("📋 Задачи", callback_data="list"),
+                 Button("🔁 Расписание", callback_data="habits")])
+    return Markup(rows)
+
+
+def to_today() -> Markup:
+    return Markup([[Button("☀️ Открыть «Сегодня»", callback_data="today")]])
