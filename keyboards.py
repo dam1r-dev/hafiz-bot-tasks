@@ -160,14 +160,19 @@ def habit_answered(habit_id: int, day: date) -> Markup:
                     Button("🔁 Расписание", callback_data="habits")]])
 
 
-def habit_card(habit_id: int, ready: bool, paused: bool, today: date | None, done: bool) -> Markup:
+def habit_card(habit_id: int, ready: bool, paused: bool, today: date | None, status: str | None) -> Markup:
     """today — если дело стоит на сегодня."""
     rows = []
     if today is not None:
         key = f"{habit_id}:{today.toordinal()}"
-        rows.append([Button("↩️ Снять отметку", callback_data=f"h_undo:{key}")] if done else
-                    [Button("✅ Сделано", callback_data=f"h_done:{key}"),
-                     Button("❌ Не сделал", callback_data=f"h_miss:{key}")])
+        row = []
+        if status != "done":
+            row.append(Button("✅ Сделано", callback_data=f"h_done:{key}"))
+        if status != "missed":
+            row.append(Button("❌ Не сделал", callback_data=f"h_miss:{key}"))
+        rows.append(row)
+        if status in ("done", "skipped", "missed"):
+            rows.append([Button("↩️ Снять отметку", callback_data=f"h_undo:{key}")])
     rows.append([Button("📅 Дни", callback_data=f"h_days:{habit_id}"),
                  Button("🕒 Время", callback_data=f"h_time:{habit_id}")])
     row = [Button("✏️ Название", callback_data=f"h_name:{habit_id}")]
@@ -226,7 +231,7 @@ def to_habits() -> Markup:
     return Markup([[Button("🔁 К расписанию", callback_data="habits")]])
 
 
-def today(items: list[tuple[str, str]]) -> Markup:
+def today(items: list[tuple[str, str]], fix: bool = False) -> Markup:
     """items: (подпись, callback_data) для ещё не сделанного."""
     rows = []
     for label, data in items[:MAX_TASK_BUTTONS]:
@@ -234,8 +239,17 @@ def today(items: list[tuple[str, str]]) -> Markup:
         if data.startswith("t_h:"):  # дело из расписания можно отметить и как несделанное
             row.append(Button("❌", callback_data="t_hx:" + data[4:]))
         rows.append(row)
+    if fix:
+        rows.append([Button("✏️ Исправить отметку", callback_data="t_fix")])
     rows.append([Button("📋 Задачи", callback_data="list"),
                  Button("🔁 Расписание", callback_data="habits")])
+    return Markup(rows)
+
+
+def today_fix(items: list[tuple[str, str]]) -> Markup:
+    rows = [[Button(parsing.shorten(f"↩️ {label}", 50), callback_data=data)]
+            for label, data in items[:MAX_TASK_BUTTONS]]
+    rows.append([Button("⬅️ Назад", callback_data="today")])
     return Markup(rows)
 
 

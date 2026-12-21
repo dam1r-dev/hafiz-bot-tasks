@@ -352,7 +352,7 @@ def test_chat_today(chat):  # noqa: F811
     for label in ("✅ Старое", "✅ 20:00 Таджвид"):
         reply = chat.press(buttons(reply)[label])
     assert "Всё сделано" in reply["text"]
-    assert list(buttons(reply)) == ["📋 Задачи", "🔁 Расписание"]
+    assert list(buttons(reply)) == ["✏️ Исправить отметку", "📋 Задачи", "🔁 Расписание"]
 
 
 def test_chat_missed(chat):  # noqa: F811
@@ -373,4 +373,28 @@ def test_chat_missed(chat):  # noqa: F811
     reply = chat.say(kb.MENU_TODAY)
     reply = chat.press(buttons(reply)["❌"])
     assert "❌ <s>07:00 Азкары</s>" in reply["text"]
+    assert habits.marks_of(1)[NOW.date()].status == "missed"
+
+
+def test_chat_fix_mark(chat):  # noqa: F811
+    chat.say("Азкары каждый день 7:00")
+    chat.say("Отчёт сегодня 23:00")
+    today = NOW.date().toordinal()
+
+    reply = chat.say(kb.MENU_TODAY)
+    assert "✏️ Исправить отметку" not in buttons(reply)
+    reply = chat.press(f"t_h:1:{today}")
+    reply = chat.press(buttons(reply)["✅ 23:00 Отчёт"])
+    reply = chat.press(buttons(reply)["✏️ Исправить отметку"])
+    assert list(buttons(reply)) == ["↩️ ✅ 07:00 Азкары", "↩️ ✅ Отчёт", "⬅️ Назад"]
+
+    reply = chat.press(buttons(reply)["↩️ ✅ 07:00 Азкары"])
+    assert "Снял отметку" in reply["text"] and "🔁 07:00 Азкары" in reply["text"]
+    reply = chat.press(f"t_tu:1")
+    assert db.get_task(1)["done_at"] is None and "📌 23:00 Отчёт" in reply["text"]
+
+    chat.press(f"h_done:1:{today}")
+    card = chat.press("habit:1")
+    assert list(buttons(card))[:2] == ["❌ Не сделал", "↩️ Снять отметку"]
+    chat.press(buttons(card)["❌ Не сделал"])
     assert habits.marks_of(1)[NOW.date()].status == "missed"

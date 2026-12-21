@@ -294,7 +294,35 @@ async def show_today(update: Update, header: str = "") -> None:
         blocks.append("Всё сделано, машаАллах! 🎉")
     else:
         blocks.append(f"Сделано {done} из {total}. Отметить 👇")
-    await show(update, "\n\n".join(blocks), kb.today(buttons))
+    await show(update, "\n\n".join(blocks), kb.today(buttons, fix=bool(today_marked())))
+
+
+def today_marked() -> list[tuple[str, str]]:
+    """Что сегодня уже отмечено: (подпись, callback_data) для снятия отметки."""
+    current = now()
+    today = current.date()
+    day_start = datetime.combine(today, time(0), tzinfo=config.TZ)
+    items: list[tuple[time, str, str]] = []
+    for habit in habits.all_habits():
+        if not habit.ready or habit.paused or today.weekday() not in habit.days:
+            continue
+        mark = habits.marks_of(habit.id).get(today)
+        if mark and mark.status in habits.CLOSED:
+            items.append((habit.at, f"{habits.MARKS[mark.status]} {habit.at:%H:%M} {habit.title}",
+                          f"t_hu:{habit.id}:{today.toordinal()}"))
+    for task in db.tasks_done_between(day_start, day_start + timedelta(days=1)):
+        deadline = db.from_iso(task["deadline_at"])
+        at = deadline.time() if deadline and deadline.date() == today else time(23, 59, 59)
+        items.append((at, f"✅ {task['title']}", f"t_tu:{task['id']}"))
+    items.sort(key=lambda i: i[0])
+    return [(label, data) for _, label, data in items]
+
+
+async def show_today_fix(update: Update) -> None:
+    items = today_marked()
+    text = "✏️ Какую отметку снять?\nДело вернётся в список, и его можно отметить заново." if items \
+        else "Сегодня пока ничего не отмечено."
+    await show(update, text, kb.today_fix(items))
 
 
 # ---------- расписание ----------
@@ -350,7 +378,7 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
     await show(
         update, (f"{header}\n\n" if header else "") + "\n".join(lines),
         kb.habit_card(habit_id, habit.ready, habit.paused, today if is_today else None,
-                      status in habits.CLOSED),
+                      status if status in habits.CLOSED else None),
     )
 
 
@@ -550,6 +578,22 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         if habit is not None:
             db.mark_habit(habit.id, date.fromordinal(args[1]), status)
         await show_today(update, f"{habits.MARKS[status]} {escape(habit.title)}" if habit else "Этого дела уже нет.")
+    elif action == "t_fix":
+        await show_today_fix(update)
+    elif action == "t_hu":
+        habit = habits.get(args[0])
+        if habit is not None:
+            day = date.fromordinal(args[1])
+            if habit.ready and habit.on(day) > now():
+                db.unmark_habit(habit.id, day)  # время ещё не пришло — напоминание придёт как обычно
+            else:
+                db.mark_habit(habit.id, day, "asked")
+        await show_today(update, f"↩️ Снял отметку: {escape(habit.title)}" if habit else "Этого дела уже нет.")
+    elif action == "t_tu":
+        task = db.get_task(args[0])
+        if task is not None:
+            db.reopen_task(task["id"])
+        await show_today(update, f"↩️ Вернул в работу: {escape(task['title'])}" if task else "Этой задачи уже нет.")
     elif action == "t_t":
         task = db.get_task(args[0])
         if task is not None:
