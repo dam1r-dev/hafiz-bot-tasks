@@ -1,6 +1,7 @@
 """Хафиз — Telegram-бот задач и дедлайнов. Запуск: python bot.py"""
 import hashlib
 import logging
+import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from html import escape
@@ -36,6 +37,7 @@ AVATAR = Path(__file__).parent / "assets" / "avatar.jpg"
 NO_CATEGORY = "Без категории"
 MAX_TITLE = 200
 MAX_LISTED = 30
+CAPTION_LIMIT = 1000
 DATE_HINT = "Например: <i>завтра 18:00</i>, <i>пятница</i>, <i>17.12</i>, <i>17 декабря 9:30</i>"
 NEW_HINT = "Напиши задачу и срок одним сообщением.\nНапример: <i>Сдать отчёт завтра 17:00</i>"
 HABIT_HINT = (
@@ -249,7 +251,7 @@ async def show_today(update: Update, header: str = "") -> None:
         mark = habits.marks_of(habit.id).get(today)
         status = mark.status if mark else None
         line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 50))}"
-        if status in ("done", "skipped"):
+        if status in habits.CLOSED:
             plan.append((habit.at, 1, f"{habits.MARKS[status]} <s>{line}</s>", None))
         else:
             button = (f"{habit.at:%H:%M} {habit.title}", f"t_h:{habit.id}:{today.toordinal()}")
@@ -333,8 +335,9 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
     marks = habits.marks_of(habit_id)
     status = marks[today].status if today in marks else None
     lines = [f"🔁 <b>{escape(habit.title)}</b>", f"📅 {habit_when(habit)}"]
-    if status in ("done", "skipped"):
-        lines.append("✅ Сегодня сделано" if status == "done" else "⏭ Сегодня пропуск")
+    if status in habits.CLOSED:
+        lines.append({"done": "✅ Сегодня сделано", "skipped": "⏭ Сегодня пропуск",
+                      "missed": "❌ Сегодня не сделано"}[status])
     if upcoming := habits.next_time(habit, status, now()):
         lines.append(f"🔔 Напомню: {parsing.format_when(upcoming, now())}")
     if days := habits.streak(marks, today):
@@ -347,7 +350,7 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
     await show(
         update, (f"{header}\n\n" if header else "") + "\n".join(lines),
         kb.habit_card(habit_id, habit.ready, habit.paused, today if is_today else None,
-                      status in ("done", "skipped")),
+                      status in habits.CLOSED),
     )
 
 
@@ -419,7 +422,7 @@ async def handle_habit_button(update: Update, context, action: str, args: list[i
         await show(update, "Этого дела уже нет.", kb.to_habits())
         return None
     title = escape(habit.title)
-    if action in ("h_done", "h_skip", "h_later", "h_undo"):
+    if action in ("h_done", "h_miss", "h_skip", "h_later", "h_undo"):
         await answer_habit(update, habit, action, date.fromordinal(args[1]))
     elif action == "habit":
         await show_habit(update, habit_id)
@@ -463,6 +466,10 @@ async def answer_habit(update: Update, habit: habits.Habit, action: str, day: da
         count = habits.streak(habits.marks_of(habit.id), now().date())
         text = f"✅ <b>{title}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
         await show(update, text, kb.habit_answered(habit.id, day))
+    elif action == "h_miss":
+        db.mark_habit(habit.id, day, "missed")
+        await show(update, f"❌ <b>{title}</b> — не сделано, учёл в статистике",
+                   kb.habit_answered(habit.id, day))
     elif action == "h_skip":
         db.mark_habit(habit.id, day, "skipped")
         await show(update, f"⏭ <b>{title}</b> — в этот раз пропускаем", kb.habit_answered(habit.id, day))
@@ -538,11 +545,11 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show_list(update)
     elif action == "today":
         await show_today(update)
-    elif action == "t_h":
-        habit = habits.get(args[0])
+    elif action in ("t_h", "t_hx"):
+        habit, status = habits.get(args[0]), "done" if action == "t_h" else "missed"
         if habit is not None:
-            db.mark_habit(habit.id, date.fromordinal(args[1]), "done")
-        await show_today(update, f"✅ {escape(habit.title)}" if habit else "Этого дела уже нет.")
+            db.mark_habit(habit.id, date.fromordinal(args[1]), status)
+        await show_today(update, f"{habits.MARKS[status]} {escape(habit.title)}" if habit else "Этого дела уже нет.")
     elif action == "t_t":
         task = db.get_task(args[0])
         if task is not None:
@@ -561,7 +568,10 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         text = habits.stats_text(now()) or (
             "📊 Пока нечего считать.\nСтатистика появится после первых отметок «Сделано»."
         )
-        await show(update, text, kb.to_habits())
+        await show(update, text, kb.stats())
+    elif action == "hchart":
+        image, days = habits.week_chart(habits.week_start(now().date()), now())
+        await update.effective_chat.send_photo(image, caption=days or None)
     elif action == "habitnew":
         context.user_data["pending"] = {"kind": "h_new"}
         await show(update, HABIT_HINT, kb.to_habits())
@@ -854,8 +864,14 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     async def send_digest(text: str) -> None:
         await send_replacing(bot_, "msg:digest", text, kb.to_today())
 
-    async def send_weekly(text: str) -> None:
-        await bot_.send_message(config.OWNER_CHAT_ID, text)
+    async def send_weekly(text: str, image: bytes) -> None:
+        # Подпись к фото — до 1024 символов; длинные итоги идут отдельным сообщением.
+        if len(re.sub(r"<[^>]+>", "", text)) <= CAPTION_LIMIT:
+            await bot_.send_photo(config.OWNER_CHAT_ID, image, caption=text)
+            return
+        title, rest = text.split("\n\n", 1)
+        await bot_.send_photo(config.OWNER_CHAT_ID, image, caption=title)
+        await bot_.send_message(config.OWNER_CHAT_ID, rest)
 
     async def send_habit(ask: habits.Ask) -> None:
         await send_replacing(

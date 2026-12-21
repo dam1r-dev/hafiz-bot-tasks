@@ -343,6 +343,17 @@ def format_at(dt: datetime, now: datetime) -> str:
     return f"{word} в {dt:%H:%M}"
 
 
+def format_range(start: date, end: date) -> str:
+    """«14–20 декабря», «28 декабря – 3 января»."""
+    if start.month == end.month:
+        return f"{start.day}–{end.day} {_MONTHS_GEN[end.month - 1]}"
+    return f"{start.day} {_MONTHS_GEN[start.month - 1]} – {end.day} {_MONTHS_GEN[end.month - 1]}"
+
+
+def weekday_name(day: date) -> str:
+    return _WEEKDAYS_SHORT[day.weekday()].capitalize()
+
+
 def format_in(delta: timedelta) -> str:
     """Срок для фразы «через …»: «3 часа», «5 часов 20 минут», «40 минут»."""
     total_min = max(1, round(delta.total_seconds() / 60))

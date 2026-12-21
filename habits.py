@@ -20,7 +20,8 @@ ASK_AGAIN = timedelta(hours=1)
 MAX_ASKS = 3
 LATE = timedelta(minutes=30)
 
-MARKS = {"done": "✅", "skipped": "⏭"}
+MARKS = {"done": "✅", "skipped": "⏭", "missed": "❌"}
+CLOSED = tuple(MARKS)  # день отмечен, больше не спрашиваем
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def next_time(habit: Habit, today_status: str | None, now: datetime) -> datetime
     now = now.astimezone(TZ)
     for ahead in range(8):
         day = now.date() + timedelta(days=ahead)
-        if ahead == 0 and today_status in ("done", "skipped"):
+        if ahead == 0 and today_status in CLOSED:
             continue
         if day.weekday() in habit.days and habit.on(day) > now:
             return habit.on(day)
@@ -112,7 +113,7 @@ def streak(marks: dict[date, Mark], today: date) -> int:
         status = marks[day].status
         if status == "done":
             count += 1
-        elif status == "asked" and day < today:
+        elif status == "missed" or (status == "asked" and day < today):
             break
     return count
 
@@ -135,7 +136,7 @@ def tally(marks: dict[date, Mark], start: date, end: date, today: date) -> tuple
     for day, mark in marks.items():
         if start <= day <= end:
             done += mark.status == "done"
-            missed += mark.status == "asked" and day < today
+            missed += mark.status == "missed" or (mark.status == "asked" and day < today)
     return done, done + missed
 
 
@@ -178,6 +179,72 @@ def stats_text(now: datetime) -> str | None:
     ])
 
 
+@dataclass(frozen=True)
+class DayStat:
+    day: date
+    done: int
+    planned: int | None   # None — день ещё впереди
+    missed: tuple[str, ...]
+
+
+def week_days(start: date, now: datetime) -> list[DayStat]:
+    """Неделя с `start` по дням. Сегодня в план входит и то, что ещё не отмечено."""
+    today = now.astimezone(TZ).date()
+    items = [(habit, marks_of(habit.id)) for habit in all_habits()]
+    result = []
+    for offset in range(7):
+        day = start + timedelta(days=offset)
+        if day > today:
+            result.append(DayStat(day, 0, None, ()))
+            continue
+        done, planned, missed = 0, 0, []
+        for habit, marks in items:
+            status = marks[day].status if day in marks else None
+            if status == "done":
+                done += 1
+                planned += 1
+            elif status == "missed" or (status == "asked" and day < today):
+                planned += 1
+                missed.append(habit.title)
+            elif day == today and status in (None, "asked") and habit.ready \
+                    and not habit.paused and day.weekday() in habit.days:
+                planned += 1  # сегодня ещё не отмечено — пока не промах
+        result.append(DayStat(day, done, planned, tuple(missed)))
+    return result
+
+
+def days_text(days: list[DayStat]) -> str:
+    lines = []
+    for d in days:
+        if not d.planned:
+            continue  # день впереди или дел не было — на графике это разрыв линии
+        name = f"{parsing.weekday_name(d.day)} {d.day.day:02}.{d.day.month:02}"
+        if d.done == d.planned:
+            lines.append(f"{name} · {d.done}/{d.planned} ✅")
+        else:
+            line = f"{name} · {d.done}/{d.planned}"
+            if d.missed:
+                line += " · нет: " + ", ".join(escape(parsing.shorten(t, 25)) for t in d.missed)
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def week_chart(start: date, now: datetime) -> tuple[bytes, str]:
+    """Картинка недели и подпись по дням."""
+    import chart
+
+    days = week_days(start, now)
+    points = [
+        chart.Point(parsing.weekday_name(d.day), f"{d.day.day:02}.{d.day.month:02}", d.done, d.planned)
+        for d in days
+    ]
+    end = start + timedelta(days=6)
+    image = chart.render_week(
+        points, f"Неделя {parsing.format_range(start, end)}", "дела по расписанию · сделано за день"
+    )
+    return image, days_text(days)
+
+
 def weekly_report(now: datetime) -> str | None:
     """Итоги прошлой недели, пн–вс. None — если отмечать было нечего."""
     today = now.astimezone(TZ).date()
@@ -209,18 +276,22 @@ def weekly_report(now: datetime) -> str | None:
     ]
     if best[0] > 1:
         blocks.append(f"🔥 Лучшая серия: {escape(best[1])}, {best[0]} подряд")
+    blocks.append("<b>По дням</b>\n" + days_text(week_days(start, now)))
     return "\n\n".join(blocks)
 
 
-async def check_weekly(now: datetime, send: Callable[[str], Awaitable[None]]) -> bool:
-    """В понедельник утром, раз в неделю. Ошибка отправки — повтор через минуту."""
+async def check_weekly(
+    now: datetime, send: Callable[[str, bytes], Awaitable[None]]
+) -> bool:
+    """В понедельник утром, раз в неделю: текст и график. Ошибка отправки — повтор через минуту."""
     now = now.astimezone(TZ)
     monday = week_start(now.date()).isoformat()
     if not (REPORT_FROM <= now.time() < REPORT_UNTIL) or db.get_meta("last_weekly") == monday:
         return False
     text = weekly_report(now)
     if text is not None:
-        await send(text)
+        image, _ = week_chart(week_start(now.date()) - timedelta(days=7), now)
+        await send(text, image)
     db.set_meta("last_weekly", monday)
     return text is not None
 
@@ -275,7 +346,7 @@ def today_lines(now: datetime) -> list[str]:
         mark = marks_of(habit.id).get(today)
         line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 60))}"
         status = mark.status if mark else None
-        lines.append(f"{MARKS[status]} <s>{line}</s>" if status in ("done", "skipped") else f"• {line}")
+        lines.append(f"{MARKS[status]} <s>{line}</s>" if status in CLOSED else f"• {line}")
     return lines
 
 

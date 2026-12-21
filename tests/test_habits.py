@@ -256,7 +256,8 @@ def test_tally_and_weekly_report(base):
 def test_weekly_once_on_monday_morning(base):
     out = []
 
-    async def send(text):
+    async def send(text, image):
+        assert image.startswith(b"\x89PNG")
         out.append(text)
 
     db.add_habit("Таджвид", "0123456", "20:00", at(7, 12))
@@ -277,6 +278,52 @@ def test_chat_stats(chat):  # noqa: F811
     assert "Таджвид" in text and "🟡 1/2" in text and "50%" in text
     assert "Неделя: 1/2 · 30 дней: 50%" in chat.press("habit:1")["text"]
     assert buttons(chat.press("habits"))["📊 Статистика"] == "hstats"
+    chat.telegram.calls.clear()
+    chat.press("hchart")
+    photo = next(p for name, p in chat.telegram.calls if name == "sendPhoto")
+    assert "Пн 14.12" not in photo["caption"]  # дел ещё не было
+    assert "Вт 15.12 · 0/1 · нет: Таджвид" in photo["caption"]
+    assert "Ср 16.12 · 1/1 ✅" in photo["caption"]
+
+
+def test_week_days_and_chart(base):
+    import chart
+
+    db.add_habit("Таджвид", "0123456", "20:00", at(7, 12))
+    db.add_habit("Тренировка", "024", "19:00", at(7, 12))
+    db.mark_habit(1, date(2026, 12, 14), "done")
+    db.mark_habit(2, date(2026, 12, 14), "asked")
+    db.mark_habit(1, date(2026, 12, 15), "skipped")
+    db.mark_habit(1, date(2026, 12, 16), "done")
+    days = habits.week_days(date(2026, 12, 14), at(16, 12))  # среда, днём
+    assert [(d.done, d.planned) for d in days] == \
+        [(1, 2), (0, 0), (1, 2), (0, None), (0, None), (0, None), (0, None)]
+    assert days[0].missed == ("Тренировка",)
+    text = habits.days_text(days)
+    assert text.splitlines() == ["Пн 14.12 · 1/2 · нет: Тренировка", "Ср 16.12 · 1/2"]
+    image = chart.render_week(
+        [chart.Point("Пн", "14.12", 1, 2), chart.Point("Вт", "15.12", 0, 0),
+         chart.Point("Ср", "16.12", 2, 2), chart.Point("Чт", "17.12", 0, None)], "Неделя", "тест")
+    assert image.startswith(b"\x89PNG")
+
+
+def test_weekly_report_long_text_split(chat, monkeypatch):  # noqa: F811
+    for i in range(12):
+        db.add_habit(f"Очень длинное название дела номер {i} " + "х" * 20, "0123456", "20:00", at(1, 12))
+        for d in range(14, 21):
+            db.mark_habit(i + 1, date(2026, 12, d), "asked")
+    monkeypatch.setattr(bot, "now", lambda: at(21, 9))
+    chat.telegram.calls.clear()
+
+    class Context:
+        bot = chat.app.bot
+
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    names = [name for name, _ in chat.telegram.calls]
+    assert "sendPhoto" in names
+    photo = next(p for name, p in chat.telegram.calls if name == "sendPhoto")
+    assert photo["caption"].startswith("📊 <b>Итоги недели</b>")
+    assert any("По дням" in p.get("text", "") for name, p in chat.telegram.calls if name == "sendMessage")
 
 
 # ---------- сегодня ----------
@@ -295,7 +342,7 @@ def test_chat_today(chat):  # noqa: F811
     assert "Отчёт" not in text and "Сделано 1 из 5" in text
     assert text.index("‼️ Старое") < text.index("✅ <s>07:00 Азкары</s>") \
         < text.index("📌 16:23 Ифтар") < text.index("🔁 19:00 Тренировка") < text.index("🔁 20:00 Таджвид")
-    marks = list(buttons(reply))
+    marks = [label for label in buttons(reply) if label != "❌"]
     assert marks[:4] == ["✅ Старое", "✅ 16:23 Ифтар", "✅ 19:00 Тренировка", "✅ 20:00 Таджвид"]
 
     reply = chat.press(buttons(reply)["✅ 19:00 Тренировка"])
@@ -306,3 +353,24 @@ def test_chat_today(chat):  # noqa: F811
         reply = chat.press(buttons(reply)[label])
     assert "Всё сделано" in reply["text"]
     assert list(buttons(reply)) == ["📋 Задачи", "🔁 Расписание"]
+
+
+def test_chat_missed(chat):  # noqa: F811
+    chat.say("Азкары каждый день 7:00")
+    today = NOW.date().toordinal()
+
+    reply = chat.press(f"h_miss:1:{today}")
+    assert "не сделано" in reply["text"]
+    assert habits.marks_of(1)[NOW.date()].status == "missed"
+    card = chat.press("habit:1")
+    assert "❌ Сегодня не сделано" in card["text"] and "↩️ Снять отметку" in buttons(card)
+    assert habits.next_ask(habits.get(1), habits.marks_of(1), NOW + timedelta(hours=1)) is None
+    assert habits.tally(habits.marks_of(1), NOW.date(), NOW.date(), NOW.date()) == (0, 1)
+    day = habits.week_days(habits.week_start(NOW.date()), NOW)[NOW.weekday()]
+    assert day.missed == ("Азкары",)
+
+    chat.press(buttons(card)["↩️ Снять отметку"])
+    reply = chat.say(kb.MENU_TODAY)
+    reply = chat.press(buttons(reply)["❌"])
+    assert "❌ <s>07:00 Азкары</s>" in reply["text"]
+    assert habits.marks_of(1)[NOW.date()].status == "missed"
