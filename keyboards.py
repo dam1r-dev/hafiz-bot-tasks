@@ -23,11 +23,11 @@ def menu() -> ReplyKeyboardMarkup:
 
 
 def reminder(task_id: int) -> Markup:
-    return Markup([
-        [Button("✅ Готово", callback_data=f"done:{task_id}")],
-        [Button("⏰ +1 час", callback_data=f"hour:{task_id}"),
-         Button("📅 Перенести", callback_data=f"move:{task_id}")],
-    ])
+    return Markup([[
+        Button("✅ Готово", callback_data=f"done:{task_id}"),
+        Button("⏰ +1 ч", callback_data=f"hour:{task_id}"),
+        Button("📅 Дата", callback_data=f"move:{task_id}"),
+    ]])
 
 
 def card(task_id: int, has_deadline: bool) -> Markup:
@@ -146,11 +146,11 @@ _DAY_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
 def habit_ask(habit_id: int, day: date) -> Markup:
     key = f"{habit_id}:{day.toordinal()}"
-    return Markup([
-        [Button("✅ Сделано", callback_data=f"h_done:{key}")],
-        [Button("⏰ Через час", callback_data=f"h_later:{key}"),
-         Button("⏭ Не сегодня", callback_data=f"h_skip:{key}")],
-    ])
+    return Markup([[
+        Button("✅ Готово", callback_data=f"h_done:{key}"),
+        Button("⏰ +1 ч", callback_data=f"h_later:{key}"),
+        Button("⏭ Пропуск", callback_data=f"h_skip:{key}"),
+    ]])
 
 
 def habit_answered(habit_id: int, day: date) -> Markup:

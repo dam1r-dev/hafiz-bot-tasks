@@ -334,9 +334,21 @@ def format_when(dt: datetime, now: datetime) -> str:
     return f"{word}, {dt:%H:%M}" if word else format_dt(dt, now)
 
 
+def format_at(dt: datetime, now: datetime) -> str:
+    """«сегодня в 18:00», «завтра в 10:00», «пт, 25 декабря в 18:00»."""
+    dt, now = dt.astimezone(TZ), now.astimezone(TZ)
+    word = {-1: "вчера", 0: "сегодня", 1: "завтра"}.get((dt.date() - now.date()).days)
+    if word is None:
+        word = format_dt(dt, now).rsplit(",", 1)[0]
+    return f"{word} в {dt:%H:%M}"
+
+
 def format_in(delta: timedelta) -> str:
     """Срок для фразы «через …»: «3 часа», «5 часов 20 минут», «40 минут»."""
     total_min = max(1, round(delta.total_seconds() / 60))
+    if total_min >= 10:
+        # Проверка идёт раз в минуту: «5 часов 59 минут» на деле значит «6 часов».
+        total_min = round(total_min / 5) * 5
     hours, minutes = divmod(total_min, 60)
     parts = []
     if hours:

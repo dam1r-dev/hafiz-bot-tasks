@@ -19,6 +19,7 @@ NOW = datetime(2026, 12, 16, 12, 0, tzinfo=config.TZ)  # среда
 class FakeTelegram(BaseRequest):
     def __init__(self):
         self.calls = []
+        self.last_id = 0
 
     read_timeout = 5
 
@@ -34,7 +35,8 @@ class FakeTelegram(BaseRequest):
         if name == "getMe":
             result = {"id": 1, "is_bot": True, "first_name": "H", "username": "hafiz_bot"}
         elif name in ("sendMessage", "editMessageText"):
-            result = {"message_id": 1, "date": 0, "chat": {"id": OWNER, "type": "private"}}
+            self.last_id += 1
+            result = {"message_id": self.last_id, "date": 0, "chat": {"id": OWNER, "type": "private"}}
         else:
             result = True
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -203,8 +205,8 @@ def test_menu_and_list(chat):
     assert "Задач нет" in chat.say(kb.MENU_LIST)["text"]
     chat.say("Отчёт завтра 10:00")
     reply = chat.say(kb.MENU_LIST)
-    assert "🔴 Отчёт" in reply["text"] and "#1" not in reply["text"]
-    assert buttons(reply)["🔴 Отчёт"] == "task:1"
+    assert "🟡 Завтра</b>\n• 10:00 Отчёт" in reply["text"] and "#1" not in reply["text"]
+    assert buttons(reply)["Отчёт"] == "task:1"
     assert len(db.list_open_tasks()) == 1  # кнопки меню не стали задачами
 
 
@@ -252,10 +254,18 @@ def test_reminder_and_digest_have_buttons(chat, monkeypatch):
     chat.loop.run_until_complete(bot.reminder_job(Context))
     sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
     assert [list(buttons(p)) for p in sent] == [
-        ["✅ Готово", "⏰ +1 час", "📅 Перенести"], ["📋 К списку"]]
+        ["✅ Готово", "⏰ +1 ч", "📅 Дата"], ["📋 К списку"]]
     chat.telegram.calls.clear()
     chat.loop.run_until_complete(bot.reminder_job(Context))
     assert chat.telegram.calls == []
+
+    # следующая ступень заменяет прошлое напоминание, а не копится в чате
+    first = db.get_meta("msg:task:1")
+    monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 5, 0, tzinfo=config.TZ) + timedelta(hours=11))
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    deleted = [p for name, p in chat.telegram.calls if name == "deleteMessage"]
+    assert [str(p["message_id"]) for p in deleted] == [first]
+    assert db.get_meta("msg:task:1") != first
 
 
 def test_profile_setup_uploads_avatar_once(chat, tmp_path, monkeypatch):

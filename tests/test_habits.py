@@ -153,7 +153,7 @@ def test_digest_with_schedule_only(base):
         out.append(text)
 
     asyncio.run(reminders.check_digest(at(17, 9), send))
-    assert "По расписанию" in out[0] and "19:00 — Таджвид" in out[0]
+    assert "Расписание" in out[0] and "• 19:00 Таджвид" in out[0]
 
 
 # ---------- чат ----------

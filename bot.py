@@ -120,37 +120,33 @@ def sorted_open_tasks() -> list:
 
 
 async def show_list(update: Update) -> None:
+    """Задачи по дням: просрочено, сегодня, завтра, позже, без срока."""
     tasks = sorted_open_tasks()
     if not tasks:
         await show(update, f"🎉 Задач нет.\n\n{NEW_HINT}")
         return
     current = now()
-    listed = tasks[:MAX_LISTED]
-    groups: dict[str, list] = defaultdict(list)
-    for t in listed:
-        groups[t["category"] or NO_CATEGORY].append(t)
-    names = sorted(groups, key=lambda n: (n == NO_CATEGORY, n.casefold()))
+    groups: dict[str, list[str]] = defaultdict(list)
+    for t in tasks[:MAX_LISTED]:
+        deadline = db.from_iso(t["deadline_at"])
+        title = escape(parsing.shorten(t["title"], 50))
+        if deadline is None:
+            groups["⚪️ Без срока"].append(f"• {title}")
+            continue
+        days = (deadline.date() - current.date()).days
+        if deadline <= current:
+            groups["‼️ Просрочено"].append(f"• {title} · {parsing.format_when(deadline, current)}")
+        elif days <= 1:
+            groups["🔴 Сегодня" if days == 0 else "🟡 Завтра"].append(f"• {deadline:%H:%M} {title}")
+        else:
+            groups["🟢 Позже"].append(f"• {title} · {parsing.format_dt(deadline, current)}")
 
-    blocks = [f"📋 <b>Мои задачи: {len(tasks)}</b>"]
-    buttons = []
-    for name in names:
-        lines = [f"📁 <b>{escape(parsing.shorten(name, 40))}</b>"]
-        for t in groups[name]:
-            deadline = db.from_iso(t["deadline_at"])
-            mark = parsing.urgency(deadline, current)
-            if deadline is None:
-                when = "без дедлайна"
-            else:
-                when = parsing.format_when(deadline, current)
-                left = parsing.format_remaining(deadline - current)
-                when += f" · {left}"
-            lines.append(f"{mark} {escape(parsing.shorten(t['title'], 50))}\n      <i>{when}</i>")
-            buttons.append((t["id"], f"{mark} {t['title']}"))
-        blocks.append("\n".join(lines))
+    order = ("‼️ Просрочено", "🔴 Сегодня", "🟡 Завтра", "🟢 Позже", "⚪️ Без срока")
+    blocks = [f"📋 <b>Задачи: {len(tasks)}</b>"]
+    blocks += [f"<b>{name}</b>\n" + "\n".join(groups[name]) for name in order if groups[name]]
     if len(tasks) > MAX_LISTED:
         blocks.append(f"…и ещё {len(tasks) - MAX_LISTED}")
-    blocks.append("Нажми на задачу, чтобы изменить её 👇")
-    await show(update, "\n\n".join(blocks), kb.tasks(buttons, "task"))
+    await show(update, "\n\n".join(blocks), kb.tasks([(t["id"], t["title"]) for t in tasks], "task"))
 
 
 async def show_done_picker(update: Update) -> None:
@@ -746,23 +742,45 @@ async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 # ---------- фон и запуск ----------
 
+async def send_replacing(bot, key: str, text: str, markup=None) -> None:
+    """Отправляет сообщение и убирает предыдущее с тем же ключом: в чате одно живое напоминание."""
+    message = await bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=markup)
+    old = db.get_meta(key)
+    db.set_meta(key, str(message.message_id))
+    if not old:
+        return
+    try:
+        await bot.delete_message(config.OWNER_CHAT_ID, int(old))
+    except TelegramError:
+        # Старше 48 часов удалить нельзя — хотя бы снимаем кнопки.
+        try:
+            await bot.edit_message_reply_markup(config.OWNER_CHAT_ID, int(old), reply_markup=None)
+        except TelegramError:
+            pass
+
+
 async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    bot_ = context.bot
+
     async def send_reminder(reminder: reminders.Reminder) -> None:
-        await context.bot.send_message(
-            config.OWNER_CHAT_ID, reminder.text, reply_markup=kb.reminder(reminder.task_id)
+        await send_replacing(
+            bot_, f"msg:task:{reminder.task_id}", reminder.text, kb.reminder(reminder.task_id)
         )
 
     async def send_digest(text: str) -> None:
-        await context.bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=kb.to_list())
+        await send_replacing(bot_, "msg:digest", text, kb.to_list())
+
+    async def send_weekly(text: str) -> None:
+        await bot_.send_message(config.OWNER_CHAT_ID, text)
 
     async def send_habit(ask: habits.Ask) -> None:
-        await context.bot.send_message(
-            config.OWNER_CHAT_ID, ask.text, reply_markup=kb.habit_ask(ask.habit_id, ask.day)
+        await send_replacing(
+            bot_, f"msg:habit:{ask.habit_id}", ask.text, kb.habit_ask(ask.habit_id, ask.day)
         )
 
     await reminders.check_and_send(now(), send_reminder)
     await habits.check_and_send(now(), send_habit)
-    await habits.check_weekly(now(), send_digest)
+    await habits.check_weekly(now(), send_weekly)
     await reminders.check_digest(now(), send_digest)
 
 

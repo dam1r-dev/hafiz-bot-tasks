@@ -131,30 +131,25 @@ def stage_text(index: int, task: TaskState, now: datetime) -> str:
     """Срок считается от `now`: если ступень пришла с опозданием, текст всё равно верный."""
     stage = STAGES[index]
     deadline = task.deadline.astimezone(TZ)
-    title = escape(task.title)
-    when = f"📅 {parsing.format_dt(deadline, now)}"
+    title = f"<b>{escape(task.title)}</b>"
+    when = parsing.format_at(deadline, now)
 
     if stage.morning:
         days = (deadline.date() - now.astimezone(TZ).date()).days
-        left = {0: "сегодня", 1: "завтра"}.get(
-            days, f"через {days} {parsing.plural(days, ('день', 'дня', 'дней'))}"
-        )
         icon = "⏰" if stage.key == "1d" else "🗓"
-        return f"{icon} <b>{title}</b>\nДедлайн {left}\n{when}"
+        if days <= 1:
+            return f"{icon} {title}\nДедлайн {when}"
+        return f"{icon} {title}\nДедлайн через {days} {parsing.plural(days, ('день', 'дня', 'дней'))} · {when}"
 
+    icon = {"12h": "⏰", "6h": "❗️", "3h": "❗️"}.get(stage.key, "🚨")
     left = parsing.format_in(deadline - now)
-    if stage.key == "12h":
-        return f"⏰ <b>{title}</b>\nДедлайн через {left}\n{when}"
-    if stage.key in ("6h", "3h"):
-        return f"❗️❗️❗️ <b>{title}</b>\nДедлайн через {left}!\n{when}"
-    icon = "🚨" if stage.key == "1h" else "🚨🚨"
-    left = "ЧАС" if left == "1 час" else left.upper()
-    return f"{icon} <b>ЧЕРЕЗ {left}: {escape(task.title.upper())}</b>\n{when}"
+    left = "час" if left == "1 час" else left
+    return f"{icon} {title}\nЧерез {left} · {when}"
 
 
 def overdue_text(task: TaskState, now: datetime) -> str:
-    when = parsing.format_when(task.deadline, now)
-    return f"‼️ <b>Просрочено: {escape(task.title)}</b>\n📅 Дедлайн был: {when}"
+    when = parsing.format_at(task.deadline, now)
+    return f"‼️ <b>{escape(task.title)}</b>\nПросрочено, дедлайн был {when}"
 
 
 # ---------- утренняя сводка ----------
@@ -182,19 +177,21 @@ def digest_text(
     if not (overdue or today or tomorrow or today_habits):
         return None
 
-    blocks = ["☀️ <b>Доброе утро! План на день</b>"]
+    blocks = ["☀️ <b>Доброе утро! План на сегодня</b>"]
     if today_habits:
-        blocks.append("\n".join(["<b>🔁 По расписанию</b>", *today_habits]))
+        blocks.append("\n".join(["<b>🔁 Расписание</b>", *today_habits]))
     for header, group in (
-        ("‼️ Просрочено", overdue), ("🔴 Сегодня", today), ("🟡 Завтра", tomorrow),
+        ("‼️ Просрочено", overdue), ("📌 Сегодня", today), ("Завтра", tomorrow),
     ):
         if not group:
             continue
-        lines = [f"<b>{header}: {len(group)}</b>"]
+        lines = [f"<b>{header}</b>"]
         for t in group[:DIGEST_MAX_LINES]:
             title = escape(parsing.shorten(t.title, 60))
-            time_part = "" if group is overdue else f"{t.deadline.astimezone(TZ):%H:%M} — "
-            lines.append(f"• {time_part}{title}")
+            if group is overdue:
+                lines.append(f"• {title} · {parsing.format_when(t.deadline, now)}")
+            else:
+                lines.append(f"• {t.deadline.astimezone(TZ):%H:%M} {title}")
         if len(group) > DIGEST_MAX_LINES:
             lines.append(f"…и ещё {len(group) - DIGEST_MAX_LINES}")
         blocks.append("\n".join(lines))

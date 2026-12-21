@@ -20,7 +20,7 @@ ASK_AGAIN = timedelta(hours=1)
 MAX_ASKS = 3
 LATE = timedelta(minutes=30)
 
-MARKS = {"done": "✅", "skipped": "⏭", "asked": "⬜️", None: "⬜️"}
+MARKS = {"done": "✅", "skipped": "⏭"}
 
 
 @dataclass(frozen=True)
@@ -273,8 +273,9 @@ def today_lines(now: datetime) -> list[str]:
         if not habit.ready or habit.paused or today.weekday() not in habit.days:
             continue
         mark = marks_of(habit.id).get(today)
-        title = escape(parsing.shorten(habit.title, 60))
-        lines.append(f"{MARKS[mark.status if mark else None]} {habit.at:%H:%M} — {title}")
+        line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 60))}"
+        status = mark.status if mark else None
+        lines.append(f"{MARKS[status]} <s>{line}</s>" if status in ("done", "skipped") else f"• {line}")
     return lines
 
 

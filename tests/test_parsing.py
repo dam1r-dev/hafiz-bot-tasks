@@ -109,7 +109,9 @@ def test_format_in():
     assert format_in(timedelta(hours=3)) == "3 часа"
     assert format_in(timedelta(hours=2, minutes=59, seconds=40)) == "3 часа"
     assert format_in(timedelta(hours=5, minutes=20)) == "5 часов 20 минут"
-    assert format_in(timedelta(minutes=21)) == "21 минуту"
+    assert format_in(timedelta(minutes=21)) == "20 минут"
+    assert format_in(timedelta(minutes=7)) == "7 минут"
+    assert format_in(timedelta(hours=5, minutes=59, seconds=20)) == "6 часов"
 
 
 def test_urgency():
