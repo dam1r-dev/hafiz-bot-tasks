@@ -277,7 +277,7 @@ async def show_today(update: Update, header: str = "") -> None:
     overdue.sort(key=lambda o: o[0])
     plan.sort(key=lambda p: (p[0], p[1]))
     buttons = [o[2] for o in overdue] + [p[3] for p in plan if p[3]]
-    done = sum(1 for p in plan if p[3] is None)
+    done = sum(1 for p in plan if p[2].startswith("✅"))  # ⏭ и ❌ отмечены, но не сделаны
     total = len(plan) + len(overdue)
 
     title = f"☀️ <b>Сегодня, {parsing.format_dt(current).rsplit(',', 1)[0]}</b>"
@@ -290,10 +290,10 @@ async def show_today(update: Update, header: str = "") -> None:
         blocks.append("<b>Просрочено</b>\n" + "\n".join(o[1] for o in overdue))
     if plan:
         blocks.append("\n".join(p[2] for p in plan))
-    if done == total:
-        blocks.append("Всё сделано, машаАллах! 🎉")
-    else:
+    if buttons:
         blocks.append(f"Сделано {done} из {total}. Отметить 👇")
+    else:
+        blocks.append(f"Сделано {done} из {total}" + (", машаАллах! 🎉" if done == total else ""))
     await show(update, "\n\n".join(blocks), kb.today(buttons, fix=bool(today_marked())))
 
 

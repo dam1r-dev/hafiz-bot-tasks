@@ -351,7 +351,7 @@ def test_chat_today(chat):  # noqa: F811
     assert "✅ <s>16:23 Ифтар</s>" in reply["text"] and db.get_task(1)["done_at"]
     for label in ("✅ Старое", "✅ 20:00 Таджвид"):
         reply = chat.press(buttons(reply)[label])
-    assert "Всё сделано" in reply["text"]
+    assert "Сделано 5 из 5, машаАллах! 🎉" in reply["text"]
     assert list(buttons(reply)) == ["✏️ Исправить отметку", "📋 Задачи", "🔁 Расписание"]
 
 
