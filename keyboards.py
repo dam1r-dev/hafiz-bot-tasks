@@ -31,18 +31,21 @@ def reminder(task_id: int) -> Markup:
     ]])
 
 
-def card(task_id: int, has_deadline: bool) -> Markup:
+def card(task_id: int, has_deadline: bool, repeating: bool = False) -> Markup:
     row = [Button("📅 Перенести" if has_deadline else "📅 Дедлайн", callback_data=f"move:{task_id}")]
     if has_deadline:
         row.insert(0, Button("⏰ +1 час", callback_data=f"hour:{task_id}"))
-    return Markup([
+    rows = [
         [Button("✅ Готово", callback_data=f"done:{task_id}")],
         row,
         [Button("📁 Категория", callback_data=f"cat:{task_id}"),
          Button("✏️ Название", callback_data=f"name:{task_id}")],
-        [Button("🗑 Удалить", callback_data=f"del:{task_id}"),
-         Button("⬅️ К списку", callback_data="list")],
-    ])
+    ]
+    if repeating:
+        rows.append([Button("🔁 Не повторять", callback_data=f"norepeat:{task_id}")])
+    rows.append([Button("🗑 Удалить", callback_data=f"del:{task_id}"),
+                 Button("⬅️ К списку", callback_data="list")])
+    return Markup(rows)
 
 
 def confirm_date(task_id: int) -> Markup:
@@ -145,9 +148,17 @@ HABIT_TIMES = tuple(time(h) for h in (6, 7, 8, 9, 12, 15, 18, 19, 20, 21, 22))
 _DAY_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
 
-def habit_ask(habit_id: int, day: date) -> Markup:
+def plus_row(habit_id: int, day: date, target: int, action: str) -> list[Button]:
+    """+N к счётчику. action: h_add — в вопросе, h_addc — в карточке."""
+    steps = (1, 5) if target < 10 else (10, 33, 100)
+    return [Button(f"+{n}", callback_data=f"{action}:{habit_id}:{day.toordinal()}:{n}")
+            for n in steps if n <= target]
+
+
+def habit_ask(habit_id: int, day: date, target: int | None = None) -> Markup:
     key = f"{habit_id}:{day.toordinal()}"
-    return Markup([
+    rows = [plus_row(habit_id, day, target, "h_add")] if target else []
+    return Markup(rows + [
         [Button("✅ Готово", callback_data=f"h_done:{key}"),
          Button("❌ Не сделал", callback_data=f"h_miss:{key}")],
         [Button("⏰ +1 ч", callback_data=f"h_later:{key}"),
@@ -155,16 +166,45 @@ def habit_ask(habit_id: int, day: date) -> Markup:
     ])
 
 
+def group(gid: int, items: list[tuple[int, str]]) -> Markup:
+    """Одно сообщение про несколько дел. Всё отмечено — остаётся только переход к расписанию."""
+    rows = [
+        [Button(parsing.shorten(f"✅ {title}", 40), callback_data=f"g_done:{gid}:{habit_id}"),
+         Button("❌", callback_data=f"g_miss:{gid}:{habit_id}")]
+        for habit_id, title in items[:MAX_TASK_BUTTONS]
+    ]
+    rows.append([Button("⏰ +1 ч", callback_data=f"g_later:{gid}")] if items
+                else [Button("🔁 Расписание", callback_data="habits")])
+    return Markup(rows)
+
+
+def evening(day: date, items: list[tuple[int, str]]) -> Markup:
+    """Вечерний итог: день в кнопках, чтобы после полуночи отметка попала в нужный день."""
+    rows = [
+        [Button(parsing.shorten(f"✅ {title}", 40), callback_data=f"ev_done:{habit_id}:{day.toordinal()}"),
+         Button("❌", callback_data=f"ev_miss:{habit_id}:{day.toordinal()}")]
+        for habit_id, title in items[:MAX_TASK_BUTTONS]
+    ]
+    rows.append([Button("☀️ Сегодня", callback_data="today"),
+                 Button("🔁 Расписание", callback_data="habits")])
+    return Markup(rows)
+
+
 def habit_answered(habit_id: int, day: date) -> Markup:
     return Markup([[Button("↩️ Отменить", callback_data=f"h_undo:{habit_id}:{day.toordinal()}"),
                     Button("🔁 Расписание", callback_data="habits")]])
 
 
-def habit_card(habit_id: int, ready: bool, paused: bool, today: date | None, status: str | None) -> Markup:
-    """today — если дело стоит на сегодня."""
+def habit_card(
+    habit_id: int, ready: bool, paused: bool, today: date | None, status: str | None,
+    target: int | None = None, fasting: bool | None = None,
+) -> Markup:
+    """today — если дело стоит на сегодня. fasting — None: кнопки «Пост» нет."""
     rows = []
     if today is not None:
         key = f"{habit_id}:{today.toordinal()}"
+        if target and status is None:
+            rows.append(plus_row(habit_id, today, target, "h_addc"))
         row = []
         if status != "done":
             row.append(Button("✅ Сделано", callback_data=f"h_done:{key}"))
@@ -178,6 +218,10 @@ def habit_card(habit_id: int, ready: bool, paused: bool, today: date | None, sta
     row = [Button("✏️ Название", callback_data=f"h_name:{habit_id}")]
     if ready:
         row.append(Button("▶️ Включить" if paused else "⏸ Пауза", callback_data=f"h_pause:{habit_id}"))
+    rows.append(row)
+    row = [Button("🔢 Счётчик", callback_data=f"h_goal:{habit_id}")]
+    if fasting is not None:
+        row.append(Button("🌙 Пост: вкл" if fasting else "🌙 Пост: выкл", callback_data=f"h_fast:{habit_id}"))
     rows.append(row)
     rows.append([Button("🗑 Удалить", callback_data=f"h_del:{habit_id}"),
                  Button("⬅️ К расписанию", callback_data="habits")])
@@ -236,8 +280,8 @@ def today(items: list[tuple[str, str]], fix: bool = False) -> Markup:
     rows = []
     for label, data in items[:MAX_TASK_BUTTONS]:
         row = [Button(parsing.shorten(f"✅ {label}", 50), callback_data=data)]
-        if data.startswith("t_h:"):  # дело из расписания можно отметить и как несделанное
-            row.append(Button("❌", callback_data="t_hx:" + data[4:]))
+        if data.startswith(("t_h:", "t_hc:")):  # дело из расписания можно отметить и как несделанное
+            row.append(Button("❌", callback_data="t_hx:" + data.split(":", 1)[1]))
         rows.append(row)
     if fix:
         rows.append([Button("✏️ Исправить отметку", callback_data="t_fix")])
@@ -259,4 +303,27 @@ def to_today() -> Markup:
 
 def stats() -> Markup:
     return Markup([[Button("📈 График недели", callback_data="hchart"),
-                    Button("🔁 К расписанию", callback_data="habits")]])
+                    Button("🗓 Месяц", callback_data="hmonth")],
+                   [Button("🔁 К расписанию", callback_data="habits")]])
+
+
+def fast_eve(day: date) -> Markup:
+    """Вечерний вопрос про завтрашний пост; день — в кнопках."""
+    return Markup([[Button("✅ Буду", callback_data=f"f_yes:{day.toordinal()}"),
+                    Button("⏭ Не в этот раз", callback_data=f"f_no:{day.toordinal()}")]])
+
+
+def fast_skipped(day: date) -> Markup:
+    return Markup([[Button("↩️ Отменить", callback_data=f"f_undo:{day.toordinal()}"),
+                    Button("🔁 Расписание", callback_data="habits")]])
+
+
+# ---------- копия базы ----------
+
+def restore_cancel() -> Markup:
+    return Markup([[Button("⬅️ Отмена", callback_data="rs_no")]])
+
+
+def restore_confirm() -> Markup:
+    return Markup([[Button("✅ Заменить", callback_data="rs_yes"),
+                    Button("⬅️ Отмена", callback_data="rs_no")]])

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.request import BaseRequest
 
 import bot
@@ -20,6 +21,9 @@ class FakeTelegram(BaseRequest):
     def __init__(self):
         self.calls = []
         self.last_id = 0
+        self.documents = []  # (имя файла, содержимое, параметры) отправленных документов
+        self.files = {}      # file_id -> содержимое для getFile и скачивания
+        self.fail = set()    # методы Bot API, которые должны упасть
 
     read_timeout = 5
 
@@ -31,8 +35,23 @@ class FakeTelegram(BaseRequest):
 
     async def do_request(self, url, method, request_data=None, **kwargs):
         name = url.rsplit("/", 1)[1]
-        self.calls.append((name, request_data.parameters if request_data else {}))
-        if name == "getMe":
+        if "/file/bot" in url:  # скачивание файла
+            return 200, self.files[name]
+        params = request_data.parameters if request_data else {}
+        self.calls.append((name, params))
+        if name in self.fail:
+            raise NetworkError("нет сети")
+        if name == "getFile":
+            file_id = params["file_id"]
+            path = f"https://api.telegram.org/file/bot123:fake/documents/{file_id}"
+            result = {"file_id": file_id, "file_unique_id": "u", "file_path": path,
+                      "file_size": len(self.files[file_id])}
+        elif name == "sendDocument":
+            for filename, content, _ in request_data.multipart_data.values():
+                self.documents.append((filename, content, params))
+            self.last_id += 1
+            result = {"message_id": self.last_id, "date": 0, "chat": {"id": OWNER, "type": "private"}}
+        elif name == "getMe":
             result = {"id": 1, "is_bot": True, "first_name": "H", "username": "hafiz_bot"}
         elif name in ("sendMessage", "editMessageText"):
             self.last_id += 1
@@ -51,6 +70,7 @@ class Chat:
     def _process(self, payload):
         self.n += 1
         self.telegram.calls.clear()
+        self.telegram.documents.clear()
         update = Update.de_json({"update_id": self.n, **payload}, self.app.bot)
         self.loop.run_until_complete(self.app.process_update(update))
         out = [p for name, p in self.telegram.calls if name in ("sendMessage", "editMessageText")]
@@ -66,6 +86,18 @@ class Chat:
 
     def say(self, text, chat_id=OWNER):
         return self._process({"message": self._message(text, chat_id)})
+
+    def send_file(self, content, name="hafiz-2026-12-13.db", caption=None, size=None, chat_id=OWNER):
+        """Пользователь присылает документ."""
+        file_id = f"f{self.n + 1}"
+        self.telegram.files[file_id] = content
+        message = self._message("", chat_id)
+        message.pop("text"), message.pop("entities")
+        message["document"] = {"file_id": file_id, "file_unique_id": "u", "file_name": name,
+                               "file_size": len(content) if size is None else size}
+        if caption:
+            message["caption"] = caption
+        return self._process({"message": message})
 
     def edit_old(self, text):
         return self._process({"edited_message": self._message(text, OWNER)})

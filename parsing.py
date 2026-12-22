@@ -1,4 +1,5 @@
 """Разбор и форматирование дат. Только чистые функции: `now` всегда передаётся явно."""
+import calendar
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -14,6 +15,10 @@ _MONTHS_GEN = (
 _MONTHS_NOM = (
     "январь", "февраль", "март", "апрель", "май", "июнь",
     "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
+)
+_MONTHS_DAT = (
+    "январю", "февралю", "марту", "апрелю", "маю", "июню",
+    "июлю", "августу", "сентябрю", "октябрю", "ноябрю", "декабрю",
 )
 # Только точные формы: «5 марок» в названии задачи — это не 5 марта.
 _MONTHS = {
@@ -232,6 +237,19 @@ def parse_schedule(text: str) -> Schedule:
     return Schedule(_clean_schedule_title(rest), tuple(sorted(days)), at or default_at, recurring)
 
 
+_COUNTER_RE = re.compile(r"\b(\d{1,6})\s+раза?\b(?!\s+в\s+недел)")
+MIN_COUNTER = 5
+MAX_COUNTER = 100_000
+
+
+def counter_target(title: str) -> int | None:
+    """«Истигфар 100 раз» → 100. «3 раза в неделю» и малые числа — не счётчик."""
+    for m in _COUNTER_RE.finditer(title.casefold()):
+        if MIN_COUNTER <= int(m[1]) <= MAX_COUNTER:
+            return int(m[1])
+    return None
+
+
 def parse_time(text: str) -> time | None:
     """Ответ на вопрос «во сколько?»: «20:00», «20.30», «в 8 вечера», «20»."""
     text = re.sub(r"^(\d{1,2})\.(\d{2})$", r"\1:\2", _plain(" ".join(text.split())))
@@ -350,6 +368,26 @@ def format_range(start: date, end: date) -> str:
     return f"{start.day} {_MONTHS_GEN[start.month - 1]} – {end.day} {_MONTHS_GEN[end.month - 1]}"
 
 
+def month_name(month: int, case: str = "nom") -> str:
+    """«декабрь» (nom) или «декабрю» (dat: «к декабрю»)."""
+    return (_MONTHS_DAT if case == "dat" else _MONTHS_NOM)[month - 1]
+
+
+_FASTING_RE = re.compile(r"(?<!\w)пост(?!\w)", re.IGNORECASE)
+_SOCIAL = ("инст", "телеграм", "тикток", "канал", "блог", "linkedin", "линкедин")
+
+
+def has_post_word(title: str) -> bool:
+    """В названии есть слово «пост» целиком (не «поставить», не «посты»)."""
+    return bool(_FASTING_RE.search(title))
+
+
+def is_fasting(title: str) -> bool:
+    """Дело про пост (Рамадан, понедельник и четверг), а не про пост в соцсети."""
+    low = title.casefold()
+    return has_post_word(title) and not any(word in low for word in _SOCIAL)
+
+
 def weekday_name(day: date) -> str:
     return _WEEKDAYS_SHORT[day.weekday()].capitalize()
 
@@ -383,3 +421,76 @@ def urgency(deadline: datetime | None, now: datetime) -> str:
 
 def shorten(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+# ---------- задачи раз в месяц ----------
+
+@dataclass(frozen=True)
+class Monthly:
+    title: str
+    day: int      # 1–31
+    at: time
+
+
+# «5 числа», «5-го числа», «5 число»; либо порядковое «5-е» без слова «число».
+_MONTH_DAY = (
+    r"(?:(?P<d>\d{1,2})(?:-(?:е|го|ое|ого))?\s+числ[оа]|(?P<d2>\d{1,2})-(?:е|го))"
+)
+_MONTH_TAIL = r"(?:\s+(?:кажд(?:ого|ый)\s+)?месяц(?:а)?)?"
+_MONTHLY_RES = tuple(re.compile(p) for p in (
+    rf"\bкажд(?:ое|ого)\s+{_MONTH_DAY}{_MONTH_TAIL}",
+    rf"(?<![\d-]){_MONTH_DAY}\s+(?:кажд(?:ого|ый)\s+месяц(?:а)?|ежемесячно)\b",
+    rf"\b(?:кажд(?:ый|ого)\s+месяц|ежемесячно)\s+(?:(?:в|на)\s+)?{_MONTH_DAY}",
+))
+
+
+def parse_monthly(text: str) -> Monthly | None:
+    """«Оплатить интернет каждое 5 число в 12:00» → название, день месяца, время.
+
+    День вне 1–31 не распознаётся. Без времени — как у дедлайна без времени (23:59).
+    """
+    if sum(1 for line in text.splitlines() if line.strip()) > 1:
+        return None  # несколько строк — это список, а не одна задача
+    rest = " ".join(text.split())
+    for pattern in _MONTHLY_RES:
+        m = pattern.search(_plain(rest))
+        if m is None:
+            continue
+        day = int(m["d"] or m["d2"])
+        if not 1 <= day <= 31:
+            return None
+        rest = _cut(rest, m)
+        at, rest = _take_time(rest)
+        tokens = rest.split()
+        while tokens and tokens[-1].lower() in _FILLER:
+            tokens.pop()
+        return Monthly(_clean_title(tokens), day, at or DEFAULT_TIME)
+    return None
+
+
+def monthly_occurrence(year: int, month: int, day: int, at: time) -> datetime:
+    """Дата в месяце; если такого дня нет (31 февраля) — последний день месяца."""
+    last = calendar.monthrange(year, month)[1]
+    return datetime.combine(date(year, month, min(day, last)), at, tzinfo=TZ)
+
+
+def next_monthly(day: int, at: time, after: datetime) -> datetime:
+    """Ближайшее «день/время» строго позже `after`."""
+    after = after.astimezone(TZ)
+    year, month = after.year, after.month
+    while True:
+        candidate = monthly_occurrence(year, month, day, at)
+        if candidate > after:
+            return candidate
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def format_monthly(day: int) -> str:
+    return f"каждый месяц, {day} числа"
+
+
+def format_date(dt: datetime, now: datetime) -> str:
+    """«5 января»; год — только если дата далеко (больше 300 дней)."""
+    dt, now = dt.astimezone(TZ), now.astimezone(TZ)
+    text = f"{dt.day} {_MONTHS_GEN[dt.month - 1]}"
+    return text + f" {dt.year}" if abs((dt.date() - now.date()).days) > 300 else text

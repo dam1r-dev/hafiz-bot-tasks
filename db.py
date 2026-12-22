@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from datetime import date, datetime
 
 import config
+import parsing
+import reminders
 
 DEFAULT_CATEGORIES = ("Учёба", "Проекты", "Работа", "Личное")
 
@@ -22,7 +24,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     reminder_stage   INTEGER NOT NULL DEFAULT 0,
     last_reminder_at TEXT NULL,
     -- Зарезервировано под будущую синхронизацию с Google Calendar.
-    gcal_event_id    TEXT NULL
+    gcal_event_id    TEXT NULL,
+    -- Раз в месяц: число (1–31), плановое время очередного раза и созданная после выполнения копия.
+    repeat_day       INTEGER NULL,
+    repeat_from      TEXT NULL,
+    next_id          INTEGER NULL
 );
 -- Повторяющиеся дела. days — цифры дней недели, «024» = пн, ср, пт.
 CREATE TABLE IF NOT EXISTS habits (
@@ -32,7 +38,11 @@ CREATE TABLE IF NOT EXISTS habits (
     at          TEXT NULL,
     paused      INTEGER NOT NULL DEFAULT 0,
     -- Расписание действует с этого момента: более ранние напоминания не досылаются.
-    active_from TEXT NOT NULL
+    active_from TEXT NOT NULL,
+    -- Счётчик в день (например, истигфар 100 раз); NULL — обычное дело.
+    target      INTEGER NULL,
+    -- Дело про пост: накануне спрашиваем, в день поста пишем время ифтара.
+    fasting     INTEGER NOT NULL DEFAULT 0
 );
 -- Одна строка на дело и день. status: asked (ждём ответа), done, skipped.
 CREATE TABLE IF NOT EXISTS habit_log (
@@ -41,6 +51,7 @@ CREATE TABLE IF NOT EXISTS habit_log (
     status   TEXT NOT NULL,
     asks     INTEGER NOT NULL DEFAULT 0,
     next_at  TEXT NULL,
+    count    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (habit_id, day)
 );
 CREATE TABLE IF NOT EXISTS meta (
@@ -73,6 +84,14 @@ def init_db() -> None:
     """Создаёт таблицы; стандартные категории — только при самом первом запуске."""
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        _add_column(conn, "tasks", "repeat_day", "INTEGER NULL")
+        _add_column(conn, "tasks", "repeat_from", "TEXT NULL")
+        _add_column(conn, "tasks", "next_id", "INTEGER NULL")
+        _add_column(conn, "habits", "target", "INTEGER NULL")
+        _add_column(conn, "habit_log", "count", "INTEGER NOT NULL DEFAULT 0")
+        _add_column(conn, "habits", "fasting", "INTEGER NOT NULL DEFAULT 0")
+        _migrate_counters(conn)
+        _migrate_fasting(conn)
         seeded = conn.execute("SELECT 1 FROM meta WHERE key = 'seeded'").fetchone()
         if not seeded:
             conn.executemany(
@@ -82,11 +101,38 @@ def init_db() -> None:
             conn.execute("INSERT INTO meta(key, value) VALUES ('seeded', '1')")
 
 
+def _add_column(conn, table: str, column: str, definition: str) -> None:
+    """Миграция живой базы: колонка добавляется, только если её ещё нет."""
+    if column not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _migrate_counters(conn) -> None:
+    """Один раз: у дел с «100 раз» в названии появляется счётчик."""
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'counters_migrated'").fetchone():
+        return
+    for row in conn.execute("SELECT id, title FROM habits WHERE target IS NULL").fetchall():
+        if target := parsing.counter_target(row["title"]):
+            conn.execute("UPDATE habits SET target = ? WHERE id = ?", (target, row["id"]))
+    conn.execute("INSERT INTO meta(key, value) VALUES ('counters_migrated', '1')")
+
+
+def _migrate_fasting(conn) -> None:
+    """Один раз: дела со словом «пост» в названии помечаются как постные."""
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'fasting_migrated'").fetchone():
+        return
+    for row in conn.execute("SELECT id, title FROM habits").fetchall():
+        if parsing.is_fasting(row["title"]):
+            conn.execute("UPDATE habits SET fasting = 1 WHERE id = ?", (row["id"],))
+    conn.execute("INSERT INTO meta(key, value) VALUES ('fasting_migrated', '1')")
+
+
 # ---------- задачи ----------
 
 _TASK_COLUMNS = """
     t.id, t.title, t.category_id, t.deadline_at, t.done_at, t.created_at,
-    t.reminder_stage, t.last_reminder_at, c.name AS category
+    t.reminder_stage, t.last_reminder_at, t.repeat_day, t.repeat_from, t.next_id,
+    c.name AS category
 """
 
 
@@ -135,18 +181,73 @@ def tasks_for_reminders() -> list[sqlite3.Row]:
 
 
 def set_done(task_id: int, now: datetime) -> bool:
+    """Отмечает задачу; у повторяющейся тут же создаётся следующая — в одной транзакции."""
     with _connect() as conn:
         cur = conn.execute(
             "UPDATE tasks SET done_at = ? WHERE id = ? AND done_at IS NULL",
             (to_iso(now), task_id),
         )
-        return cur.rowcount > 0
+        if cur.rowcount == 0:
+            return False
+        _spawn_next(conn, task_id, now)
+        return True
+
+
+def _spawn_next(conn, task_id: int, now: datetime) -> None:
+    """Копия на следующий месяц: после и планового срока этого раза, и текущего момента."""
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not row["repeat_day"]:
+        return
+    if row["next_id"] and conn.execute(
+        "SELECT 1 FROM tasks WHERE id = ?", (row["next_id"],)
+    ).fetchone():
+        return  # копия уже есть (возврат в работу не успел её убрать)
+    now = now.astimezone(config.TZ)
+    planned = from_iso(row["repeat_from"]) or from_iso(row["deadline_at"])
+    at = planned.time() if planned else parsing.DEFAULT_TIME
+    deadline = parsing.next_monthly(row["repeat_day"], at, max(planned, now) if planned else now)
+    new_id = conn.execute(
+        "INSERT INTO tasks(title, category_id, deadline_at, created_at, reminder_stage, "
+        "repeat_day, repeat_from) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (row["title"], row["category_id"], to_iso(deadline), to_iso(now),
+         reminders.initial_stage(deadline, now), row["repeat_day"], to_iso(deadline)),
+    ).lastrowid
+    conn.execute("UPDATE tasks SET next_id = ? WHERE id = ?", (new_id, task_id))
 
 
 def reopen_task(task_id: int) -> bool:
+    """Возвращает задачу в работу; автоматически созданная копия исчезает, если её не трогали."""
     with _connect() as conn:
-        cur = conn.execute("UPDATE tasks SET done_at = NULL WHERE id = ?", (task_id,))
-        return cur.rowcount > 0
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("UPDATE tasks SET done_at = NULL WHERE id = ?", (task_id,))
+        if row["done_at"] is not None and row["next_id"]:
+            _drop_untouched_next(conn, row)
+        return True
+
+
+def _drop_untouched_next(conn, row) -> None:
+    nxt = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["next_id"],)).fetchone()
+    if nxt is not None:
+        untouched = (
+            nxt["done_at"] is None and nxt["deadline_at"] == nxt["repeat_from"]
+            and nxt["title"] == row["title"] and nxt["category_id"] == row["category_id"]
+            and nxt["repeat_day"] == row["repeat_day"]
+        )
+        if not untouched:
+            return  # её уже сделали или поменяли — не трогаем
+        conn.execute("DELETE FROM tasks WHERE id = ?", (nxt["id"],))
+    conn.execute("UPDATE tasks SET next_id = NULL WHERE id = ?", (row["id"],))
+
+
+def set_repeat(task_id: int, day: int | None, planned: datetime | None = None) -> None:
+    """Повтор раз в месяц; planned — плановый срок этого раза (не меняется при переносе)."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET repeat_day = ?, repeat_from = ? WHERE id = ?",
+            (day, to_iso(planned) if planned else None, task_id),
+        )
 
 
 def rename_task(task_id: int, title: str) -> bool:
@@ -234,12 +335,24 @@ def delete_category(category_id: int) -> int:
 
 # ---------- расписание ----------
 
-def add_habit(title: str, days: str, at: str | None, now: datetime) -> int:
+def add_habit(
+    title: str, days: str, at: str | None, now: datetime, target: int | None = None
+) -> int:
     with _connect() as conn:
         return conn.execute(
-            "INSERT INTO habits(title, days, at, active_from) VALUES (?, ?, ?, ?)",
-            (title, days, at, to_iso(now)),
+            "INSERT INTO habits(title, days, at, active_from, target, fasting) VALUES (?, ?, ?, ?, ?, ?)",
+            (title, days, at, to_iso(now), target, int(parsing.is_fasting(title))),
         ).lastrowid
+
+
+def set_habit_target(habit_id: int, target: int | None) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE habits SET target = ? WHERE id = ?", (target, habit_id))
+
+
+def set_habit_fasting(habit_id: int, fasting: bool) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE habits SET fasting = ? WHERE id = ?", (int(fasting), habit_id))
 
 
 def list_habits() -> list[sqlite3.Row]:
@@ -288,15 +401,33 @@ def habit_log(habit_id: int) -> list[sqlite3.Row]:
 
 
 def mark_habit(
-    habit_id: int, day: date, status: str, next_at: datetime | None = None
+    habit_id: int, day: date, status: str, next_at: datetime | None = None,
+    count: int | None = None,
 ) -> None:
+    """count=None — счётчик не трогаем."""
     with _connect() as conn:
         conn.execute(
-            "INSERT INTO habit_log(habit_id, day, status, next_at) VALUES (?, ?, ?, ?) "
+            "INSERT INTO habit_log(habit_id, day, status, next_at, count) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(habit_id, day) DO UPDATE "
-            "SET status = excluded.status, next_at = excluded.next_at",
-            (habit_id, day.isoformat(), status, to_iso(next_at) if next_at else None),
+            "SET status = excluded.status, next_at = excluded.next_at, "
+            "count = CASE WHEN ? THEN excluded.count ELSE count END",
+            (habit_id, day.isoformat(), status, to_iso(next_at) if next_at else None,
+             count or 0, count is not None),
         )
+
+
+def set_habit_count(habit_id: int, day: date, count: int) -> None:
+    """Только счётчик существующей отметки."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE habit_log SET count = ? WHERE habit_id = ? AND day = ?",
+            (count, habit_id, day.isoformat()),
+        )
+
+
+def delete_meta(key: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
 
 def unmark_habit(habit_id: int, day: date) -> None:

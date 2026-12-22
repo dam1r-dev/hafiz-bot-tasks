@@ -20,6 +20,7 @@ from telegram.ext import (
     filters,
 )
 
+import backup
 import config
 import db
 import habits
@@ -57,7 +58,11 @@ HELP = (
     "Утром в 9:00 пришлю план на день.\n\n"
     "Для повторяющихся дел назови дни:\n"
     "<i>Таджвид каждый день 20:00</i>\n"
-    "<i>Тренировка пн, ср, пт 19:00</i>\n\n"
+    "<i>Тренировка пн, ср, пт 19:00</i>\n"
+    "Со счётчиком: <i>Истигфар 100 раз каждый день 21:00</i>. В 22:00 приходит итог дня.\n"
+    "Дело со словом «пост» — постное: накануне спрошу, на закате скажу про ифтар.\n"
+    "Раз в месяц: <i>Оплатить интернет каждое 5 число</i>.\n"
+    "Копия базы: /backup, по воскресеньям приходит сама. Восстановить: /restore.\n\n"
     "«☀️ Сегодня» — всё, что нужно сделать сегодня.\n"
     "Остальное — кнопками внизу 👇"
 )
@@ -68,8 +73,10 @@ DESCRIPTION = (
 SHORT_DESCRIPTION = "Хафиз помнит твои дедлайны"
 COMMANDS = [
     ("today", "Что сегодня"), ("list", "Мои задачи"), ("schedule", "Расписание"), ("add", "Новая задача"), ("done", "Отметить готовое"),
-    ("categories", "Категории"), ("help", "Как пользоваться"),
+    ("categories", "Категории"), ("backup", "Копия базы"), ("restore", "Восстановить из копии"),
+    ("help", "Как пользоваться"),
 ]
+RESTORE_KINDS = ("restore", "rs_confirm")
 
 
 def now() -> datetime:
@@ -105,6 +112,8 @@ def card_text(task) -> str:
         lines.append(f"{parsing.urgency(deadline, current)} " + (
             "Просрочено" if left <= timedelta(0) else f"Осталось {parsing.format_remaining(left)}"
         ))
+    if task["repeat_day"]:
+        lines.append(f"🔁 {parsing.format_monthly(task['repeat_day'])}")
     lines.append(f"📁 {escape(task['category'] or NO_CATEGORY)}")
     return "\n".join(lines)
 
@@ -112,7 +121,7 @@ def card_text(task) -> str:
 async def show_card(update: Update, task_id: int, header: str = "", confirm: bool = False) -> None:
     task = db.get_task(task_id)
     markup = (
-        kb.confirm_date(task_id) if confirm else kb.card(task_id, task["deadline_at"] is not None)
+        kb.confirm_date(task_id) if confirm else kb.card(task_id, task["deadline_at"] is not None, bool(task["repeat_day"]))
     )
     await show(update, (f"{header}\n\n" if header else "") + card_text(task), markup)
 
@@ -132,7 +141,7 @@ async def show_list(update: Update) -> None:
     groups: dict[str, list[str]] = defaultdict(list)
     for t in tasks[:MAX_LISTED]:
         deadline = db.from_iso(t["deadline_at"])
-        title = escape(parsing.shorten(t["title"], 50))
+        title = escape(parsing.shorten(t["title"], 50)) + (" 🔁" if t["repeat_day"] else "")
         if deadline is None:
             groups["⚪️ Без срока"].append(f"• {title}")
             continue
@@ -173,9 +182,11 @@ def apply_deadline(task_id: int, deadline: datetime) -> None:
 
 
 async def create(update: Update, context, text: str) -> None:
-    """Повторяющееся дело уходит в расписание, остальное — обычная задача."""
+    """Повторяющееся дело уходит в расписание, раз в месяц — особая задача, остальное — обычная."""
     if items := schedules_in(text):
         await create_habits(update, context, items)
+    elif monthly := parsing.parse_monthly(text):
+        await create_monthly(update, context, monthly)
     else:
         await create_task(update, context, text)
 
@@ -205,6 +216,22 @@ async def create_task(update: Update, context, text: str) -> None:
     )
 
 
+async def create_monthly(update: Update, context, item: parsing.Monthly) -> None:
+    """«Оплатить интернет каждое 5 число» → задача, которая сама возвращается каждый месяц."""
+    context.user_data.pop("pending", None)
+    if not item.title:
+        await show(update, f"Вижу дату, но не вижу задачу.\n{NEW_HINT}")
+        return
+    if len(item.title) > MAX_TITLE:
+        await show(update, f"Слишком длинное название, максимум {MAX_TITLE} символов.")
+        return
+    task_id = db.add_task(item.title, now())
+    deadline = parsing.next_monthly(item.day, item.at, now())
+    apply_deadline(task_id, deadline)
+    db.set_repeat(task_id, item.day, deadline)
+    await show_card(update, task_id, "Записал, повторяется каждый месяц. Всё верно?", confirm=True)
+
+
 async def change_date(update: Update, context, task_id: int, text: str) -> None:
     deadline = parsing.parse_deadline(text, now())
     if deadline is None or deadline <= now():
@@ -228,9 +255,18 @@ async def add_category(update: Update, name: str) -> bool:
     return True
 
 
+def next_time_note(task_id: int) -> str:
+    """Строка про следующий раз у повторяющейся задачи, которую только что отметили."""
+    task = db.get_task(task_id)
+    nxt = db.get_task(task["next_id"]) if task and task["next_id"] else None
+    if nxt is None or nxt["deadline_at"] is None:
+        return ""
+    return f"\n🔁 Следующий раз: {parsing.format_date(db.from_iso(nxt['deadline_at']), now())}"
+
+
 async def mark_done(update: Update, task) -> None:
-    db.set_done(task["id"], now())
-    await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>", kb.done(task["id"]))
+    note = next_time_note(task["id"]) if db.set_done(task["id"], now()) else ""
+    await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>{note}", kb.done(task["id"]))
 
 
 # ---------- сегодня ----------
@@ -250,12 +286,15 @@ async def show_today(update: Update, header: str = "") -> None:
             continue
         mark = habits.marks_of(habit.id).get(today)
         status = mark.status if mark else None
-        line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 50))}"
+        line = f"{habit.at:%H:%M} {escape(parsing.shorten(habit.title, 50))}{habits.progress(habit, mark)}"
+        note = habits.fast_note(habit, status, today)
         if status in habits.CLOSED:
-            plan.append((habit.at, 1, f"{habits.MARKS[status]} <s>{line}</s>", None))
+            plan.append((habit.at, 1, f"{habits.MARKS[status]} <s>{line}</s>{note}", None))
         else:
-            button = (f"{habit.at:%H:%M} {habit.title}", f"t_h:{habit.id}:{today.toordinal()}")
-            plan.append((habit.at, 0, f"🔁 {line}", button))
+            # У счётчика «✅» открывает карточку с кнопками +N.
+            action = "t_hc" if habit.target else "t_h"
+            button = (f"{habit.at:%H:%M} {habit.title}", f"{action}:{habit.id}:{today.toordinal()}")
+            plan.append((habit.at, 0, f"🔁 {line}{note}", button))
 
     for task in db.list_open_tasks():
         deadline = db.from_iso(task["deadline_at"])
@@ -363,9 +402,15 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
     marks = habits.marks_of(habit_id)
     status = marks[today].status if today in marks else None
     lines = [f"🔁 <b>{escape(habit.title)}</b>", f"📅 {habit_when(habit)}"]
+    if habit.target:
+        lines.append(f"🔢 Счётчик: цель {habit.target} в день" + (
+            f", сегодня {marks[today].count}" if today in marks else ""))
     if status in habits.CLOSED:
         lines.append({"done": "✅ Сегодня сделано", "skipped": "⏭ Сегодня пропуск",
                       "missed": "❌ Сегодня не сделано"}[status])
+    is_today = habit.ready and not habit.paused and today.weekday() in habit.days
+    if habit.fasting and is_today and status not in ("skipped", "missed"):
+        lines.append(f"🌙 Ифтар сегодня ≈{habits.iftar_at(today):%H:%M}")
     if upcoming := habits.next_time(habit, status, now()):
         lines.append(f"🔔 Напомню: {parsing.format_when(upcoming, now())}")
     if days := habits.streak(marks, today):
@@ -374,11 +419,12 @@ async def show_habit(update: Update, habit_id: int, header: str = "") -> None:
     month = habits.tally(marks, today - timedelta(days=29), today, today)
     if month[1]:
         lines.append(f"📊 Неделя: {week[0]}/{week[1]} · 30 дней: {habits.percent(*month)}")
-    is_today = habit.ready and today.weekday() in habit.days
+    on_day = habit.ready and today.weekday() in habit.days
     await show(
         update, (f"{header}\n\n" if header else "") + "\n".join(lines),
-        kb.habit_card(habit_id, habit.ready, habit.paused, today if is_today else None,
-                      status if status in habits.CLOSED else None),
+        kb.habit_card(habit_id, habit.ready, habit.paused, today if on_day else None,
+                      status if status in habits.CLOSED else None, habit.target,
+                      habit.fasting if parsing.has_post_word(habit.title) else None),
     )
 
 
@@ -434,7 +480,8 @@ async def create_habits(update: Update, context, items: list[parsing.Schedule]) 
         return
     context.user_data.pop("pending", None)
     ids = [
-        db.add_habit(s.title, "".join(map(str, s.days)), f"{s.at:%H:%M}" if s.at else None, now())
+        db.add_habit(s.title, "".join(map(str, s.days)), f"{s.at:%H:%M}" if s.at else None, now(),
+                     parsing.counter_target(s.title))
         for s in items
     ]
     if len(ids) == 1:
@@ -452,6 +499,16 @@ async def handle_habit_button(update: Update, context, action: str, args: list[i
     title = escape(habit.title)
     if action in ("h_done", "h_miss", "h_skip", "h_later", "h_undo"):
         await answer_habit(update, habit, action, date.fromordinal(args[1]))
+    elif action in ("h_add", "h_addc"):
+        await add_to_counter(update, habit, date.fromordinal(args[1]), args[2], card=action == "h_addc")
+    elif action == "h_fast":
+        db.set_habit_fasting(habit_id, not habit.fasting)
+        await show_habit(update, habit_id, "🌙 Пост включён: напомню накануне и скажу про ифтар"
+                         if not habit.fasting else "🌙 Пост выключен")
+    elif action == "h_goal":
+        context.user_data["pending"] = {"kind": "h_goal", "id": habit_id}
+        await show(update, f"🔢 <b>{title}</b>\nСколько раз в день? Например: <i>100</i>.\n"
+                   "Напиши 0, чтобы убрать счётчик.", kb.back_to_habit(habit_id))
     elif action == "habit":
         await show_habit(update, habit_id)
     elif action == "h_days":
@@ -487,13 +544,16 @@ async def handle_habit_button(update: Update, context, action: str, args: list[i
     return None
 
 
+def done_text(habit: habits.Habit) -> str:
+    count = habits.streak(habits.marks_of(habit.id), now().date())
+    return f"✅ <b>{escape(habit.title)}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
+
+
 async def answer_habit(update: Update, habit: habits.Habit, action: str, day: date) -> None:
     title = escape(habit.title)
     if action == "h_done":
-        db.mark_habit(habit.id, day, "done")
-        count = habits.streak(habits.marks_of(habit.id), now().date())
-        text = f"✅ <b>{title}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
-        await show(update, text, kb.habit_answered(habit.id, day))
+        habits.mark_done(habit, day)
+        await show(update, done_text(habit), kb.habit_answered(habit.id, day))
     elif action == "h_miss":
         db.mark_habit(habit.id, day, "missed")
         await show(update, f"❌ <b>{title}</b> — не сделано, учёл в статистике",
@@ -504,13 +564,50 @@ async def answer_habit(update: Update, habit: habits.Habit, action: str, day: da
     elif action == "h_later":
         later = now() + habits.ASK_AGAIN
         db.mark_habit(habit.id, day, "asked", later)
-        await show(update, f"⏰ <b>{title}</b>\nНапомню в {later:%H:%M}", kb.habit_ask(habit.id, day))
+        await show(update, f"⏰ <b>{title}</b>\nНапомню в {later:%H:%M}", kb.habit_ask(habit.id, day, habit.target))
     else:
-        if habit.ready and habit.on(day) > now():
-            db.unmark_habit(habit.id, day)  # отметили заранее — напоминание ещё впереди
-        else:
-            db.mark_habit(habit.id, day, "asked")
-        await show(update, f"❓ <b>{title}</b>\nОтметку снял.", kb.habit_ask(habit.id, day))
+        habits.undo(habit, day, now())
+        await show(update, f"❓ <b>{title}</b>\nОтметку снял.", kb.habit_ask(habit.id, day, habit.target))
+
+
+async def add_to_counter(update: Update, habit: habits.Habit, day: date, amount: int, card: bool) -> None:
+    """+N: дошли до цели — дело сделано, иначе обновляем то же сообщение."""
+    mark = habits.add_count(habit, day, amount, now())
+    if mark.status == "done" and habit.target and mark.count - amount < habit.target:
+        await show(update, done_text(habit), kb.habit_answered(habit.id, day))
+    elif card:
+        await show_habit(update, habit.id)
+    else:
+        await show(update, habits.ask_text(habit, mark.asks, mark.count),
+                   kb.habit_ask(habit.id, day, habit.target))
+
+
+def evening_markup(view: habits.Evening):
+    return kb.evening(view.day, list(view.items))
+
+
+async def show_evening(update: Update, day: date) -> None:
+    view = habits.evening_view(day)
+    await show(update, view.text, evening_markup(view))
+
+
+async def show_group(update: Update, gid: int, note: str = "") -> str | None:
+    view = habits.group_view(gid, note)
+    if view is None:
+        return "Это напоминание устарело."
+    await show(update, view.text, kb.group(gid, list(view.items)))
+    return None
+
+
+async def set_goal(update: Update, context, habit: habits.Habit, text: str) -> None:
+    if not (text.isascii() and text.isdigit() and int(text) <= parsing.MAX_COUNTER):
+        await show(update, f"Нужно целое число от 0 до {parsing.MAX_COUNTER}. Например: <i>100</i>",
+                   kb.back_to_habit(habit.id))
+        return
+    context.user_data.pop("pending", None)
+    target = int(text) or None
+    db.set_habit_target(habit.id, target)
+    await show_habit(update, habit.id, f"🔢 Цель: {target} в день" if target else "🔢 Счётчик убран")
 
 
 async def on_habit_text(update: Update, context, pending: dict, text: str) -> None:
@@ -528,6 +625,10 @@ async def on_habit_text(update: Update, context, pending: dict, text: str) -> No
         context.user_data.pop("pending", None)
         db.rename_habit(habit.id, title)
         await show_habit(update, habit.id, "✏️ Переименовал")
+        return
+
+    if pending["kind"] == "h_goal":
+        await set_goal(update, context, habit, text.strip())
         return
 
     answer = parsing.parse_schedule(text)
@@ -556,10 +657,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_chat.id != config.OWNER_CHAT_ID:
         return
     action, *args = query.data.split(":")
-    context.user_data.pop("pending", None)  # любое нажатие отменяет ожидание текста
+    pending = context.user_data.pop("pending", None)  # любое нажатие отменяет ожидание текста
     alert = None
     try:
-        alert = await handle_button(update, context, action, [int(a) for a in args])
+        if action == "rs_yes":
+            alert = await confirm_restore(update, pending)
+        else:
+            alert = await handle_button(update, context, action, [int(a) for a in args])
     finally:
         try:
             await query.answer(alert, show_alert=bool(alert))
@@ -575,19 +679,31 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show_today(update)
     elif action in ("t_h", "t_hx"):
         habit, status = habits.get(args[0]), "done" if action == "t_h" else "missed"
-        if habit is not None:
+        if habit is not None and status == "done":
+            habits.mark_done(habit, date.fromordinal(args[1]))
+        elif habit is not None:
             db.mark_habit(habit.id, date.fromordinal(args[1]), status)
         await show_today(update, f"{habits.MARKS[status]} {escape(habit.title)}" if habit else "Этого дела уже нет.")
+    elif action == "t_hc":
+        if habits.get(args[0]) is None:
+            await show_today(update, "Этого дела уже нет.")
+        else:
+            await show_habit(update, args[0])
+    elif action in ("ev_done", "ev_miss"):
+        habit = habits.get(args[0])
+        if habit is not None and action == "ev_done":
+            habits.mark_done(habit, date.fromordinal(args[1]))
+        elif habit is not None:
+            db.mark_habit(habit.id, date.fromordinal(args[1]), "missed")
+        await show_evening(update, date.fromordinal(args[1]))
+    elif action in ("g_done", "g_miss", "g_later"):
+        return await handle_group_button(update, action, args)
     elif action == "t_fix":
         await show_today_fix(update)
     elif action == "t_hu":
         habit = habits.get(args[0])
         if habit is not None:
-            day = date.fromordinal(args[1])
-            if habit.ready and habit.on(day) > now():
-                db.unmark_habit(habit.id, day)  # время ещё не пришло — напоминание придёт как обычно
-            else:
-                db.mark_habit(habit.id, day, "asked")
+            habits.undo(habit, date.fromordinal(args[1]), now())
         await show_today(update, f"↩️ Снял отметку: {escape(habit.title)}" if habit else "Этого дела уже нет.")
     elif action == "t_tu":
         task = db.get_task(args[0])
@@ -596,9 +712,10 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show_today(update, f"↩️ Вернул в работу: {escape(task['title'])}" if task else "Этой задачи уже нет.")
     elif action == "t_t":
         task = db.get_task(args[0])
-        if task is not None:
-            db.set_done(task["id"], now())
-        await show_today(update, f"✅ {escape(task['title'])}" if task else "Этой задачи уже нет.")
+        note = next_time_note(task["id"]) if task and db.set_done(task["id"], now()) else ""
+        await show_today(update, f"✅ {escape(task['title'])}{note}" if task else "Этой задачи уже нет.")
+    elif action == "rs_no":
+        await show(update, "Отменено, ничего не менял.")
     elif action == "pickdone":
         await show_done_picker(update)
     elif action == "cats":
@@ -616,6 +733,13 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
     elif action == "hchart":
         image, days = habits.week_chart(habits.week_start(now().date()), now())
         await update.effective_chat.send_photo(image, caption=days or None)
+    elif action == "hmonth":
+        report = habits.month_chart(now().year, now().month, now())
+        if report is None:
+            return "В этом месяце пока нечего считать."
+        await send_report(update.get_bot(), report[1], report[0])
+    elif action in ("f_yes", "f_no", "f_undo"):
+        return await handle_fast_button(update, action, date.fromordinal(args[0]))
     elif action == "habitnew":
         context.user_data["pending"] = {"kind": "h_new"}
         await show(update, HABIT_HINT, kb.to_habits())
@@ -626,6 +750,38 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
     else:
         return await handle_task_button(update, context, action, args)
     return None
+
+
+async def handle_fast_button(update: Update, action: str, day: date) -> str | None:
+    """Вечерний вопрос про пост: «Буду», «Не в этот раз» и отмена пропуска."""
+    if action == "f_yes":
+        await show(update, habits.fast_yes_text(day))
+    elif action == "f_no":
+        if not habits.fast_skip(day):
+            return "Уже отмечено или дела больше нет."
+        await show(update, f"⏭ Пост ({parsing.weekday_name(day).lower()}) пропускаем.", kb.fast_skipped(day))
+    else:
+        habits.fast_unskip(day, now())
+        await show(update, habits.fast_eve_text(day), kb.fast_eve(day))
+    return None
+
+
+async def handle_group_button(update: Update, action: str, args: list[int]) -> str | None:
+    gid = args[0]
+    if habits.group_view(gid) is None:
+        return "Это напоминание устарело."
+    if action == "g_later":
+        later = habits.group_later(gid, now())
+        return await show_group(update, gid, f"⏰ Напомню в {later:%H:%M}")
+    habit, record = habits.get(args[1]), habits.group_record(gid)
+    if habit is None or not habits.group_has(gid, habit.id):
+        return "Этого дела уже нет."
+    day = date.fromordinal(record["day"])
+    if action == "g_done":
+        habits.mark_done(habit, day)
+    else:
+        db.mark_habit(habit.id, day, "missed")
+    return await show_group(update, gid)
 
 
 async def handle_category_delete(update: Update, category_id: int, confirmed: bool) -> None:
@@ -693,6 +849,9 @@ async def handle_task_button(update: Update, context, action: str, args: list[in
             return "Этой категории уже нет."
         db.set_task_category(task_id, args[1] or None)
         await show_card(update, task_id)
+    elif action == "norepeat":
+        db.set_repeat(task_id, None)
+        await show_card(update, task_id, "🔁 Больше не повторяется")
     elif action == "name":
         context.user_data["pending"] = {"kind": "name", "id": task_id}
         await show(
@@ -723,6 +882,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     pending = context.user_data.get("pending")
+    if pending is not None and pending["kind"] in RESTORE_KINDS:
+        context.user_data.pop("pending", None)  # вместо файла пришёл текст
+        pending = None
     if pending is None:
         if text.lower().strip(".!") in YES:
             await show(update, "👍")  # привычка подтверждать дату словом «да»
@@ -732,7 +894,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if pending["kind"] == "h_new":
         # Здесь и «Футбол сб 10:00» — повторяющееся дело, а не разовая задача.
-        await create_habits(update, context, schedules_in(text) or [parsing.parse_schedule(text)])
+        if parsing.parse_monthly(text) and not schedules_in(text):
+            await create(update, context, text)
+        else:
+            await create_habits(update, context, schedules_in(text) or [parsing.parse_schedule(text)])
         return
     if pending["kind"].startswith("h_"):
         await on_habit_text(update, context, pending, text)
@@ -759,7 +924,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # Ждём дату, но пришла новая задача со сроком — записываем её.
     title, deadline = parsing.split_task(text, now())
-    if (title and deadline is not None) or any(s.title for s in schedules_in(text)):
+    if (title and deadline is not None) or any(s.title for s in schedules_in(text)) \
+            or parsing.parse_monthly(text):
         await create(update, context, text)
         return
     await change_date(update, context, task_id, text)
@@ -878,23 +1044,115 @@ async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await handle_category_delete(update, cat["id"], confirmed=False)
 
 
-# ---------- фон и запуск ----------
+# ---------- копия базы ----------
 
-async def send_replacing(bot, key: str, text: str, markup=None) -> None:
-    """Отправляет сообщение и убирает предыдущее с тем же ключом: в чате одно живое напоминание."""
-    message = await bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=markup)
-    old = db.get_meta(key)
-    db.set_meta(key, str(message.message_id))
-    if not old:
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await update.effective_chat.send_document(
+        backup.snapshot(), filename=backup.filename(now().date()), caption=backup.CAPTION
+    )
+
+
+async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["pending"] = {"kind": "restore"}
+    await show(update, "Пришли файл копии (.db). Текущие данные заменятся.", kb.restore_cancel())
+
+
+def copy_date_text(name: str | None) -> str:
+    """«Копия от 20 декабря» по имени файла hafiz-YYYY-MM-DD.db."""
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", name or "")
+    try:
+        day = datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=config.TZ) if m else None
+    except ValueError:
+        day = None
+    return f"Копия от {parsing.format_date(day, now())}" if day else "Копия"
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    pending = context.user_data.get("pending")
+    waiting = pending is not None and pending["kind"] == "restore"
+    if not waiting and (message.caption or "").strip() != "/restore":
+        await show(update, "Чтобы восстановить данные из файла, сначала отправь /restore.")
+        return
+    document = message.document
+    if document.file_size and document.file_size > backup.MAX_SIZE:
+        await show(update, "Файл больше 20 МБ, ничего не менял.")
         return
     try:
-        await bot.delete_message(config.OWNER_CHAT_ID, int(old))
+        data = bytes(await (await context.bot.get_file(document.file_id)).download_as_bytearray())
+        summary = backup.validate(data)
+    except backup.InvalidBackup:
+        await show(update, "Это не копия базы Хафиза, ничего не менял.")
+        return
     except TelegramError:
-        # Старше 48 часов удалить нельзя — хотя бы снимаем кнопки.
+        await show(update, "Не получилось скачать файл, ничего не менял.")
+        return
+    context.user_data["pending"] = {"kind": "rs_confirm", "data": data}
+    await show(
+        update,
+        f"{copy_date_text(document.file_name)}: задач {summary.tasks}, "
+        f"дел в расписании {summary.habits}. Заменить текущие данные?",
+        kb.restore_confirm(),
+    )
+
+
+async def confirm_restore(update: Update, pending: dict | None) -> str | None:
+    """Сначала уходит копия текущих данных; не ушла — ничего не меняем."""
+    if pending is None or pending["kind"] != "rs_confirm":
+        return "Нечего заменять. Отправь /restore и файл копии."
+    try:
+        await update.effective_chat.send_document(
+            backup.snapshot(), filename=f"hafiz-before-restore-{now():%Y-%m-%d}.db",
+            caption=backup.BEFORE_CAPTION,
+        )
+    except Exception:
+        log.exception("Не удалось отправить копию перед восстановлением")
+        await show(update, "Не смог сохранить текущие данные, поэтому ничего не менял.")
+        return None
+    try:
+        summary = backup.restore(pending["data"])
+    except Exception:
+        log.exception("Не удалось восстановить базу")
+        await show(update, "Не получилось восстановить. Копия прежних данных — в файле выше.")
+        return None
+    await show(update, f"✅ Восстановил: задач {summary.tasks}, дел {summary.habits}")
+    return None
+
+
+# ---------- фон и запуск ----------
+
+async def send_replacing(bot, key: str, text: str, markup=None, also: tuple[str, ...] = ()) -> None:
+    """Отправляет сообщение и убирает предыдущее с тем же ключом: в чате одно живое напоминание.
+
+    also — другие ключи, которые теперь указывают на это же сообщение (общее напоминание).
+    """
+    message = await bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=markup)
+    old_ids = []
+    for k in (key, *also):
+        old = db.get_meta(k)
+        db.set_meta(k, str(message.message_id))
+        if old and old not in old_ids:
+            old_ids.append(old)
+    for old in old_ids:
         try:
-            await bot.edit_message_reply_markup(config.OWNER_CHAT_ID, int(old), reply_markup=None)
+            await bot.delete_message(config.OWNER_CHAT_ID, int(old))
         except TelegramError:
-            pass
+            # Старше 48 часов удалить нельзя — хотя бы снимаем кнопки.
+            try:
+                await bot.edit_message_reply_markup(config.OWNER_CHAT_ID, int(old), reply_markup=None)
+            except TelegramError:
+                pass
+
+
+async def send_report(bot, text: str, image: bytes) -> None:
+    """Картинка с итогами. Подпись — до 1024 символов; длинные итоги идут отдельным сообщением."""
+    if len(re.sub(r"<[^>]+>", "", text)) <= CAPTION_LIMIT:
+        await bot.send_photo(config.OWNER_CHAT_ID, image, caption=text)
+        return
+    title, rest = text.split("\n\n", 1)
+    await bot.send_photo(config.OWNER_CHAT_ID, image, caption=title)
+    await bot.send_message(config.OWNER_CHAT_ID, rest)
 
 
 async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -909,23 +1167,45 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await send_replacing(bot_, "msg:digest", text, kb.to_today())
 
     async def send_weekly(text: str, image: bytes) -> None:
-        # Подпись к фото — до 1024 символов; длинные итоги идут отдельным сообщением.
-        if len(re.sub(r"<[^>]+>", "", text)) <= CAPTION_LIMIT:
-            await bot_.send_photo(config.OWNER_CHAT_ID, image, caption=text)
-            return
-        title, rest = text.split("\n\n", 1)
-        await bot_.send_photo(config.OWNER_CHAT_ID, image, caption=title)
-        await bot_.send_message(config.OWNER_CHAT_ID, rest)
+        await send_report(bot_, text, image)
+
+    async def send_fast_eve(day: date, text: str) -> None:
+        await send_replacing(bot_, "msg:fast", text, kb.fast_eve(day))
+
+    async def send_iftar(text: str) -> None:
+        await send_replacing(bot_, "msg:iftar", text)
 
     async def send_habit(ask: habits.Ask) -> None:
+        if ask.group:
+            view = habits.group_view(ask.group)
+            keys = tuple(f"msg:habit:{i}" for i in ask.members)
+            await send_replacing(bot_, keys[0], ask.text, kb.group(ask.group, list(view.items)), keys[1:])
+            return
+        habit = habits.get(ask.habit_id)
         await send_replacing(
-            bot_, f"msg:habit:{ask.habit_id}", ask.text, kb.habit_ask(ask.habit_id, ask.day)
+            bot_, f"msg:habit:{ask.habit_id}", ask.text,
+            kb.habit_ask(ask.habit_id, ask.day, habit.target if habit else None),
         )
 
+    async def send_evening(view: habits.Evening) -> None:
+        await send_replacing(bot_, "msg:evening", view.text, evening_markup(view))
+
     await reminders.check_and_send(now(), send_reminder)
+    await habits.check_evening(now(), send_evening)  # раньше вопросов: итог заменяет повторы
     await habits.check_and_send(now(), send_habit)
     await habits.check_weekly(now(), send_weekly)
+    await habits.check_monthly(now(), send_weekly)
+    await habits.check_fasting_eve(now(), send_fast_eve)
+    await habits.check_iftar(now(), send_iftar)
     await reminders.check_digest(now(), send_digest)
+
+    async def send_backup(data: bytes, name: str) -> None:
+        await bot_.send_document(
+            config.OWNER_CHAT_ID, data, filename=name, caption=backup.CAPTION,
+            disable_notification=True,
+        )
+
+    await backup.check_and_send(now(), send_backup)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -977,11 +1257,13 @@ def build_app(request=None) -> Application:
         "today": cmd_today, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
+        "backup": cmd_backup, "restore": cmd_restore,
     }
     new_message = filters.UpdateType.MESSAGE  # правка старого сообщения не создаёт задачу
     for name, func in handlers.items():
         app.add_handler(CommandHandler(name, func, filters=owner & new_message))
     app.add_handler(MessageHandler(owner & new_message & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(owner & new_message & filters.Document.ALL, on_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
 

@@ -398,3 +398,372 @@ def test_chat_fix_mark(chat):  # noqa: F811
     assert list(buttons(card))[:2] == ["❌ Не сделал", "↩️ Снять отметку"]
     chat.press(buttons(card)["❌ Не сделал"])
     assert habits.marks_of(1)[NOW.date()].status == "missed"
+
+
+# ---------- вечерний итог ----------
+
+def asks_at(moment):
+    out = []
+
+    async def send(ask):
+        out.append(ask)
+
+    asyncio.run(habits.check_and_send(moment, send))
+    return out
+
+
+def evening_at(moment):
+    out = []
+
+    async def send(view):
+        out.append(view)
+
+    asyncio.run(habits.check_evening(moment, send))
+    return out
+
+
+def test_evening_summary_once_in_window(base):
+    for title, days, when in (("Азкары", "0123456", "07:00"), ("Тренировка", "0123456", "19:00"),
+                              ("Чтение", "0123456", "22:30"), ("Пауза", "0123456", "08:00"),
+                              ("Пятница", "4", "09:00")):
+        db.add_habit(title, days, when, at(1, 12))
+    db.set_habit_schedule(4, "0123456", "08:00", True, at(1, 12))  # пауза
+    db.mark_habit(2, date(2026, 12, 16), "done")
+    assert evening_at(at(16, 21, 59)) == []
+    [view] = evening_at(at(16, 22))
+    assert view.text == ("🌙 <b>Итог дня</b>\nСделано 1 из 3. Осталось отметить:\n"
+                         "• 07:00 Азкары\n• 22:30 Чтение")
+    assert [i for i, _ in view.items] == [1, 3]  # дело на 22:30 тоже в списке
+    assert evening_at(at(16, 22, 1)) == []
+    assert len(evening_at(at(17, 22))) == 1  # на следующий день снова
+
+
+def test_evening_window_and_retry(base):
+    db.add_habit("Азкары", "0123456", "07:00", at(1, 12))
+    assert evening_at(at(16, 23)) == [] and db.get_meta("last_evening") is None  # окно пропущено
+
+    async def broken(view):
+        raise RuntimeError
+
+    assert asyncio.run(habits.check_evening(at(16, 22), broken)) is False
+    assert db.get_meta("last_evening") is None
+    assert len(evening_at(at(16, 22, 1))) == 1
+
+
+def test_evening_nothing_left(base):
+    db.add_habit("Азкары", "0123456", "07:00", at(1, 12))
+    db.add_habit("Пятница", "4", "09:00", at(1, 12))
+    db.mark_habit(1, date(2026, 12, 16), "missed")
+    assert evening_at(at(16, 22)) == []
+    assert db.get_meta("last_evening") == "2026-12-16"
+    # счёт: ❌ не считается сделанным
+    assert habits.evening_view(date(2026, 12, 16)).text == "🌙 <b>Итог дня</b>\nСделано 0 из 1"
+
+
+def test_evening_replaces_repeats(base):
+    db.add_habit("Чтение", "0123456", "10:00", at(1, 12))
+    db.add_habit("Вечернее", "0123456", "22:30", at(1, 12))
+    db.add_habit("Утро", "0123456", "08:00", at(1, 12))
+    db.save_habit_ask(1, date(2026, 12, 16), at(16, 22, 5))  # ждёт повтор
+    assert len(evening_at(at(16, 22))) == 1
+    assert tick(at(16, 22, 5)) == []          # повтор и опоздавшее «Утро» не приходят
+    assert habits.marks_of(1)[date(2026, 12, 16)].next_at is None
+    assert tick(at(16, 22, 29)) == []
+    assert "Пора" in tick(at(16, 22, 30))[0]  # своё время ещё впереди — напоминание остаётся
+
+
+def test_chat_evening_after_midnight(chat):  # noqa: F811
+    db.add_habit("Азкары", "0123456", "07:00", at(1, 12))
+    db.add_habit("Чтение", "0123456", "21:00", at(1, 12))
+    yesterday = NOW.date() - timedelta(days=1)  # бот «уже после полуночи»
+    reply = chat.press(f"ev_done:1:{yesterday.toordinal()}")
+    assert "Сделано 1 из 2" in reply["text"] and "• 21:00 Чтение" in reply["text"]
+    assert "Азкары" not in reply["text"] and buttons(reply)["✅ Чтение"] == f"ev_done:2:{yesterday.toordinal()}"
+    assert habits.marks_of(1)[yesterday].status == "done" and NOW.date() not in habits.marks_of(1)
+    reply = chat.press(f"ev_miss:2:{yesterday.toordinal()}")
+    assert reply["text"] == "🌙 <b>Итог дня</b>\nСделано 1 из 2"
+    assert list(buttons(reply)) == ["☀️ Сегодня", "🔁 Расписание"]
+    db.mark_habit(2, yesterday, "asked")
+    reply = chat.press(f"ev_done:2:{yesterday.toordinal()}")
+    assert reply["text"].endswith("Сделано 2 из 2, машаАллах! 🎉")
+
+
+# ---------- счётчики ----------
+
+TODAY = NOW.date()
+
+
+def press_counter(chat, data):  # noqa: F811
+    return chat.press(data.format(day=TODAY.toordinal()))
+
+
+def test_auto_target_from_text(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 21:00")
+    chat.say("Тренировка 3 раза в неделю")
+    chat.say("Бег 10 раз в неделю")
+    chat.say("Чай 4 раза каждый день 9:00")
+    assert [habits.get(i).target for i in (1, 2, 3, 4)] == [100, None, None, None]
+    assert habits.get(1).title.startswith("Истигфар 100 раз")
+    assert parsing.counter_target("Салават 5 раз") == 5
+
+
+def test_plus_buttons():
+    def row(target):
+        return [b.text for b in kb.habit_ask(1, TODAY, target).inline_keyboard[0]]
+
+    assert row(100) == ["+10", "+33", "+100"] and row(50) == ["+10", "+33"]
+    assert row(7) == ["+1", "+5"] and row(3) == ["+1"]
+    rows = kb.habit_ask(1, TODAY, 100).inline_keyboard
+    assert [b.text for b in rows[1]] == ["✅ Готово", "❌ Не сделал"]
+    assert [b.text for b in rows[2]] == ["⏰ +1 ч", "⏭ Пропуск"]
+    assert len(kb.habit_ask(1, TODAY).inline_keyboard) == 2  # без счётчика как раньше
+
+
+def test_counter_before_time_keeps_reminder(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 21:00")
+    reply = press_counter(chat, "h_addc:1:{day}:10")
+    assert "🔢 Счётчик: цель 100 в день, сегодня 10" in reply["text"] and "+33" in buttons(reply)
+    mark = habits.marks_of(1)[TODAY]
+    assert (mark.status, mark.count, mark.next_at) == ("asked", 10, at(16, 21))
+    [text] = tick(at(16, 21))
+    assert "Пора" in text and "10/100" in text
+    assert "Подряд" not in press_counter(chat, "h_add:1:{day}:33")["text"]
+    mark = habits.marks_of(1)[TODAY]
+    assert (mark.count, mark.next_at) == (43, at(16, 22))  # повтор остался
+    assert "Уже сделано?" in tick(at(16, 22))[0]
+
+
+def test_counter_reaches_target(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 21:00")
+    reply = press_counter(chat, "h_add:1:{day}:33")
+    assert "🔢 33/100" in reply["text"] and "+10" in buttons(reply)
+    for _ in range(2):
+        reply = press_counter(chat, "h_add:1:{day}:33")
+    assert "🔢 99/100" in reply["text"]
+    reply = press_counter(chat, "h_add:1:{day}:10")
+    assert "сделано" in reply["text"] and "↩️ Отменить" in buttons(reply)
+    mark = habits.marks_of(1)[TODAY]
+    assert (mark.status, mark.count) == ("done", 109)
+    assert tick(at(16, 21)) == []
+
+
+def test_counter_done_button_and_undo(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 07:00")
+    press_counter(chat, "h_add:1:{day}:10")
+    reply = press_counter(chat, "h_done:1:{day}")
+    assert habits.marks_of(1)[TODAY].count == 100 and "сделано" in reply["text"]
+    chat.press(buttons(reply)["↩️ Отменить"])  # время прошло: строка «asked», счёт с нуля
+    mark = habits.marks_of(1)[TODAY]
+    assert (mark.status, mark.count) == ("asked", 0)
+    press_counter(chat, "h_add:1:{day}:10")
+    press_counter(chat, "h_done:1:{day}")
+    reply = chat.say(kb.MENU_TODAY)
+    chat.press(buttons(reply)["✏️ Исправить отметку"])
+    chat.press(f"t_hu:1:{TODAY.toordinal()}")
+    assert habits.marks_of(1)[TODAY].count == 0
+
+
+def test_counter_missed_keeps_count(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 21:00")
+    press_counter(chat, "h_add:1:{day}:33")
+    press_counter(chat, "h_miss:1:{day}")
+    mark = habits.marks_of(1)[TODAY]
+    assert (mark.status, mark.count) == ("missed", 33)
+    press_counter(chat, "h_skip:1:{day}")
+    assert habits.marks_of(1)[TODAY].count == 33
+    card = chat.press("habit:1")
+    assert "+10" not in buttons(card)  # день закрыт — плюсов нет
+
+
+def test_counter_today_screen(chat):  # noqa: F811
+    chat.say("Истигфар 100 раз каждый день 21:00")
+    chat.say("Азкары каждый день 7:00")
+    reply = chat.say(kb.MENU_TODAY)
+    assert "🔁 21:00 Истигфар 100 раз\n" in reply["text"] + "\n"  # при нуле без прогресса
+    assert buttons(reply)["✅ 21:00 Истигфар 100 раз"] == f"t_hc:1:{TODAY.toordinal()}"
+    assert buttons(reply)["❌"] == f"t_hx:1:{TODAY.toordinal()}"
+    card = chat.press(buttons(reply)["✅ 21:00 Истигфар 100 раз"])
+    assert "+33" in buttons(card) and "✅ Сделано" in buttons(card)
+    press_counter(chat, "h_addc:1:{day}:33")
+    assert "🔁 21:00 Истигфар 100 раз · 33/100" in chat.say(kb.MENU_TODAY)["text"]
+    assert "• 21:00 Истигфар 100 раз · 33/100" in habits.today_lines(NOW)[1]
+    assert habits.tally(habits.marks_of(1), TODAY, TODAY, TODAY) == (0, 0)  # частично — не «сделано»
+
+
+def test_counter_columns_survive_upserts(base):
+    db.add_habit("Истигфар 100 раз", "0123456", "21:00", at(1, 12), 100)
+    day = date(2026, 12, 16)
+    db.mark_habit(1, day, "asked", at(16, 22), count=40)
+    db.mark_habit(1, day, "skipped")
+    db.mark_habit(1, day, "asked", at(16, 23))
+    db.save_habit_ask(1, day, at(16, 23, 30))
+    assert habits.marks_of(1)[day].count == 40
+
+
+def test_chat_set_goal(chat):  # noqa: F811
+    chat.say("Азкары каждый день 7:00")
+    assert buttons(chat.press("habit:1"))["🔢 Счётчик"] == "h_goal:1"
+    assert "Сколько раз в день?" in chat.press("h_goal:1")["text"]
+    assert "Нужно целое число" in chat.say("много")["text"]
+    assert "Нужно целое число" in chat.say("100001")["text"]
+    assert "Цель: 100 в день" in chat.say("100")["text"] and habits.get(1).target == 100
+    chat.press("h_goal:1")
+    assert "Счётчик убран" in chat.say("0")["text"] and habits.get(1).target is None
+
+
+def test_migration_old_database(tmp_path, monkeypatch):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    monkeypatch.setattr(config, "DB_PATH", str(path))
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE habits (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            days TEXT NOT NULL DEFAULT '', at TEXT NULL, paused INTEGER NOT NULL DEFAULT 0,
+            active_from TEXT NOT NULL);
+        CREATE TABLE habit_log (habit_id INTEGER NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL,
+            asks INTEGER NOT NULL DEFAULT 0, next_at TEXT NULL, PRIMARY KEY (habit_id, day));
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO habits(title, days, at, active_from) VALUES
+            ('Истигфар 100 раз', '0123456', '21:00', '2026-12-01T12:00:00+05:00'),
+            ('Тренировка 5 раз в неделю', '024', '19:00', '2026-12-01T12:00:00+05:00'),
+            ('Бег 3 раза', '024', '19:00', '2026-12-01T12:00:00+05:00');
+        INSERT INTO habit_log(habit_id, day, status, asks) VALUES (1, '2026-12-15', 'done', 1);
+    """)
+    conn.close()
+    db.init_db()
+    assert {h.id: h.target for h in habits.all_habits()} == {1: 100, 2: None, 3: None}
+    mark = habits.marks_of(1)[date(2026, 12, 15)]
+    assert (mark.status, mark.asks, mark.count) == ("done", 1, 0)
+    db.set_habit_target(1, None)
+    db.init_db()  # повторный запуск ничего не пересчитывает
+    assert habits.get(1).target is None
+
+
+# ---------- одно сообщение для нескольких дел ----------
+
+def friday_pair(when="10:00"):
+    db.add_habit("Садака", "4", when, at(1, 12))
+    db.add_habit("Купить вкусняшку домой", "4", when, at(1, 12))
+
+
+def test_group_friday_heading(base):
+    friday_pair()
+    [ask] = asks_at(at(18, 10))
+    assert ask.text == "🕌 <b>Пятница</b>\n• Садака\n• Купить вкусняшку домой"
+    assert ask.members == (1, 2) and ask.group
+    assert all(m.status == "asked" and m.asks == 1 for m in habits.marks_of(1).values())
+    assert asks_at(at(18, 10, 1)) == []
+
+
+def test_group_regular_heading_and_single(base):
+    db.add_habit("Садака", "4", "10:00", at(1, 12))
+    db.add_habit("Чтение", "0123456", "10:00", at(1, 12))
+    [ask] = asks_at(at(18, 10))
+    assert ask.text.startswith("🔔 <b>Пора</b>\n") and ask.group
+    db.mark_habit(1, date(2026, 12, 18), "done")
+    db.mark_habit(2, date(2026, 12, 18), "done")
+    db.add_habit("Один", "0123456", "12:00", at(1, 12))
+    [single] = asks_at(at(18, 12))
+    assert single.group == 0 and single.members == () and single.text == "🔔 Пора: <b>Один</b>"
+
+
+def test_group_repeat_is_grouped(base):
+    friday_pair()
+    asks_at(at(18, 10))
+    [ask] = asks_at(at(18, 11))
+    assert ask.text.startswith("❓ <b>Уже сделано?</b>\n") and ask.members == (1, 2)
+    db.mark_habit(1, date(2026, 12, 18), "done")
+    [single] = asks_at(at(18, 12))  # осталось одно дело — обычный вопрос
+    assert single.group == 0 and single.habit_id == 2 and "Уже сделано?" in single.text
+
+
+def test_group_failed_send_retried(base):
+    friday_pair()
+
+    async def broken(ask):
+        raise RuntimeError
+
+    assert asyncio.run(habits.check_and_send(at(18, 10), broken)) == 0
+    assert len(asks_at(at(18, 10, 1))) == 1
+
+
+def test_group_records_are_pruned(base):
+    friday_pair()
+    habit_list = habits.all_habits()
+    for _ in range(habits.GROUP_KEEP + 10):
+        habits.make_group(habit_list, date(2026, 12, 18), False)
+    assert db.get_meta("grp:1") is None and db.get_meta("grp:10") is None
+    assert db.get_meta(f"grp:{habits.GROUP_KEEP + 10}") is not None
+
+
+def test_chat_group_buttons(chat):  # noqa: F811
+    friday_pair()
+    [ask] = asks_at(at(18, 10))
+    gid, day = ask.group, date(2026, 12, 18)
+    reply = chat.press(f"g_done:{gid}:1")
+    assert "✅ <s>Садака</s>" in reply["text"] and "• Купить вкусняшку домой" in reply["text"]
+    assert list(buttons(reply)) == ["✅ Купить вкусняшку домой", "❌", "⏰ +1 ч"]
+    reply = chat.press(buttons(reply)["⏰ +1 ч"])
+    assert "Напомню в 13:00" in reply["text"]
+    marks = {i: habits.marks_of(i)[day] for i in (1, 2)}
+    assert marks[1].status == "done" and marks[2].next_at == NOW + timedelta(hours=1)
+    reply = chat.press(f"g_miss:{gid}:2")
+    assert "❌ <s>Купить вкусняшку домой</s>" in reply["text"] and "•" not in reply["text"]
+    assert list(buttons(reply)) == ["🔁 Расписание"]
+
+
+def test_chat_group_later_covers_all_open(chat):  # noqa: F811
+    friday_pair()
+    [ask] = asks_at(at(18, 10))
+    chat.press(f"g_later:{ask.group}")
+    assert {habits.marks_of(i)[date(2026, 12, 18)].next_at for i in (1, 2)} == {NOW + timedelta(hours=1)}
+
+
+def test_chat_group_stale_degrades(chat):  # noqa: F811
+    friday_pair()
+    assert chat.press("g_done:77:1") is None and "устарело" in chat.alert()
+    [ask] = asks_at(at(18, 10))
+    db.delete_habit(2)
+    assert chat.press(f"g_done:{ask.group}:2") is None and "уже нет" in chat.alert()
+    reply = chat.press(f"g_done:{ask.group}:1")
+    assert "Купить" not in reply["text"] and list(buttons(reply)) == ["🔁 Расписание"]
+    db.set_meta(f"grp:{ask.group}", "не json")
+    assert chat.press(f"g_later:{ask.group}") is None and "устарело" in chat.alert()
+
+
+def test_job_sends_one_message_and_replaces(chat, monkeypatch):  # noqa: F811
+    friday_pair("14:00")  # после окна утренней сводки
+    monkeypatch.setattr(bot, "now", lambda: at(18, 14))
+
+    class Context:
+        bot = chat.app.bot
+
+    def run():
+        chat.telegram.calls.clear()
+        chat.loop.run_until_complete(bot.reminder_job(Context))
+        return [p for name, p in chat.telegram.calls if name == "sendMessage"], \
+            [p for name, p in chat.telegram.calls if name == "deleteMessage"]
+
+    sent, deleted = run()
+    assert len(sent) == 1 and sent[0]["text"].startswith("🕌 <b>Пятница</b>") and deleted == []
+    assert list(buttons(sent[0])) == ["✅ Садака", "❌", "✅ Купить вкусняшку домой", "⏰ +1 ч"]  # ❌ в словаре один
+    monkeypatch.setattr(bot, "now", lambda: at(18, 15))
+    sent, deleted = run()
+    assert len(sent) == 1 and "Уже сделано?" in sent[0]["text"]
+    assert len(deleted) == 1  # прежнее сообщение убрано один раз, хотя ключей два
+    assert db.get_meta("msg:habit:1") == db.get_meta("msg:habit:2")
+
+
+def test_job_evening_then_no_duplicate(chat, monkeypatch):  # noqa: F811
+    db.add_habit("Чтение", "0123456", "10:00", at(1, 12))
+    monkeypatch.setattr(bot, "now", lambda: at(16, 22))
+
+    class Context:
+        bot = chat.app.bot
+
+    chat.telegram.calls.clear()
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
+    assert len(sent) == 1 and sent[0]["text"].startswith("🌙 <b>Итог дня</b>")
+    assert buttons(sent[0])["✅ Чтение"] == f"ev_done:1:{date(2026, 12, 16).toordinal()}"
