@@ -33,6 +33,10 @@ python bot.py
 3. Команда запуска: `pip install -r requirements.txt && python bot.py`.
 4. Запускайте **один** экземпляр: два процесса с одним токеном конфликтуют.
 
+## Сервер Linux (Oracle Cloud, любой VPS)
+
+Ubuntu 24.04. Скопируй `deploy/linux/install.sh` на сервер и запусти `bash install.sh`: он ставит Git и Python, создаёт ключ только для чтения (добавить в GitHub → Settings → Deploy keys), скачивает бота в `~/hafiz/app`, спрашивает `BOT_TOKEN` (ввод скрыт) и `OWNER_CHAT_ID` и включает службу systemd `hafiz` с перезапуском. `deploy/linux/run.sh` перед каждым стартом делает `git pull`, так что `/update` работает и здесь. Лог: `sudo journalctl -u hafiz -f`.
+
 ## Домашний компьютер (Windows)
 
 Старый ноутбук или ПК с Windows 10/11 вместо хостинга. Скрипт `deploy/windows/install.ps1` ставит Git и Python (через winget), создаёт ключ только для чтения репозитория (deploy key), скачивает бота в `C:\hafiz\app`, открывает `.env` в Блокноте, отключает сон и создаёт задачу планировщика `Hafiz`. Задача стартует при включении компьютера, без входа в систему.
