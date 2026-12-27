@@ -1,6 +1,7 @@
 """Хафиз — Telegram-бот задач и дедлайнов. Запуск: python bot.py"""
 import hashlib
 import logging
+import os
 import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
@@ -1058,6 +1059,13 @@ async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await show(update, "Пришли файл копии (.db). Текущие данные заменятся.", kb.restore_cancel())
 
 
+async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Останавливает бота; скрипт запуска делает git pull и запускает заново."""
+    db.set_meta("updating", "1")
+    await update.effective_message.reply_text("Обновляюсь, вернусь через минуту.")
+    context.application.stop_running()
+
+
 def copy_date_text(name: str | None) -> str:
     """«Копия от 20 декабря» по имени файла hafiz-YYYY-MM-DD.db."""
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", name or "")
@@ -1237,6 +1245,13 @@ async def post_init(app: Application) -> None:
             await step()
         except TelegramError as error:
             log.warning("Не удалось обновить профиль бота: %s", error)
+    if db.get_meta("updating"):
+        db.delete_meta("updating")
+        version = escape(os.getenv("HAFIZ_VERSION", "").strip() or "без git")
+        try:
+            await app.bot.send_message(config.OWNER_CHAT_ID, f"✅ Обновился: {version}")
+        except TelegramError as error:
+            log.warning("Не удалось сообщить об обновлении: %s", error)
 
 
 def build_app(request=None) -> Application:
@@ -1257,7 +1272,7 @@ def build_app(request=None) -> Application:
         "today": cmd_today, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
-        "backup": cmd_backup, "restore": cmd_restore,
+        "backup": cmd_backup, "restore": cmd_restore, "update": cmd_update,
     }
     new_message = filters.UpdateType.MESSAGE  # правка старого сообщения не создаёт задачу
     for name, func in handlers.items():

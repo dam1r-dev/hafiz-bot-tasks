@@ -308,3 +308,24 @@ def test_profile_setup_uploads_avatar_once(chat, tmp_path, monkeypatch):
         chat.telegram.calls.clear()
         chat.loop.run_until_complete(bot.post_init(chat.app))
         assert [n for n, _ in chat.telegram.calls].count("setMyProfilePhoto") == expected
+
+
+def test_update_command_stops_bot(chat, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(type(chat.app), "stop_running", lambda self: stopped.append(True))
+    assert "Обновляюсь" in chat.say("/update")["text"]
+    assert stopped == [True] and db.get_meta("updating") == "1"
+    assert chat.say("/update", chat_id=7) is None and stopped == [True]
+
+
+def test_post_init_reports_update(chat, monkeypatch):
+    monkeypatch.setenv("HAFIZ_VERSION", "abc123 <фикс>")
+    db.set_meta("updating", "1")
+    chat.telegram.calls.clear()
+    chat.loop.run_until_complete(bot.post_init(chat.app))
+    sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
+    assert sent[-1]["text"] == "✅ Обновился: abc123 &lt;фикс&gt;"
+    assert db.get_meta("updating") is None
+    chat.telegram.calls.clear()
+    chat.loop.run_until_complete(bot.post_init(chat.app))
+    assert not [p for name, p in chat.telegram.calls if name == "sendMessage"]
