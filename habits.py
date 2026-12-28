@@ -642,7 +642,7 @@ def today_lines(now: datetime) -> list[str]:
 def mark_done(habit: Habit, day: date) -> None:
     """Сделано; у счётчика заодно добирается цель."""
     mark = marks_of(habit.id).get(day)
-    count = max(mark.count if mark else 0, habit.target) if habit.target else None
+    count = habit.target or None
     db.mark_habit(habit.id, day, "done", count=count)
 
 
@@ -655,11 +655,16 @@ def undo(habit: Habit, day: date, now: datetime) -> None:
 
 
 def add_count(habit: Habit, day: date, amount: int, now: datetime) -> Mark:
-    """+N к счётчику дня. Дошли до цели — дело сделано."""
+    """+N к счётчику дня. Дошли до цели — дело сделано.
+
+    Сверх нормы не считаем: счёт упирается в цель, после отметки не растёт.
+    """
     mark = marks_of(habit.id).get(day)
+    if habit.target and mark is not None and mark.status == "done":
+        return mark
     count = (mark.count if mark else 0) + amount
     if habit.target and count >= habit.target:
-        db.mark_habit(habit.id, day, "done", count=count)
+        db.mark_habit(habit.id, day, "done", count=habit.target)
     elif mark is not None:
         db.set_habit_count(habit.id, day, count)  # статус и повтор вопроса не трогаем
     else:

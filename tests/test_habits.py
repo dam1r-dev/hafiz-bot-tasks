@@ -542,9 +542,14 @@ def test_counter_reaches_target(chat):  # noqa: F811
     assert "🔢 99/100" in reply["text"]
     reply = press_counter(chat, "h_add:1:{day}:10")
     assert "сделано" in reply["text"] and "↩️ Отменить" in buttons(reply)
+    assert "между тобой и Аллахом" in reply["text"]
     mark = habits.marks_of(1)[TODAY]
-    assert (mark.status, mark.count) == ("done", 109)
+    assert (mark.status, mark.count) == ("done", 100)  # сверх нормы не считаем
     assert tick(at(16, 21)) == []
+    # старое сообщение с кнопками: счёт не растёт, цифр сверх нормы нет
+    reply = press_counter(chat, "h_add:1:{day}:100")
+    assert habits.marks_of(1)[TODAY].count == 100
+    assert "между тобой и Аллахом" in reply["text"] and "200" not in reply["text"]
 
 
 def test_counter_done_button_and_undo(chat):  # noqa: F811

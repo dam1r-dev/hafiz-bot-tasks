@@ -78,6 +78,7 @@ COMMANDS = [
     ("help", "Как пользоваться"),
 ]
 RESTORE_KINDS = ("restore", "rs_confirm")
+BEYOND_NORM = "🤲 Норма есть. Остальное — между тобой и Аллахом."
 
 
 def now() -> datetime:
@@ -547,7 +548,8 @@ async def handle_habit_button(update: Update, context, action: str, args: list[i
 
 def done_text(habit: habits.Habit) -> str:
     count = habits.streak(habits.marks_of(habit.id), now().date())
-    return f"✅ <b>{escape(habit.title)}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
+    text = f"✅ <b>{escape(habit.title)}</b> — сделано!" + (f"\n🔥 Подряд: {count}" if count > 1 else "")
+    return text + (f"\n{BEYOND_NORM}" if habit.target else "")
 
 
 async def answer_habit(update: Update, habit: habits.Habit, action: str, day: date) -> None:
@@ -573,9 +575,12 @@ async def answer_habit(update: Update, habit: habits.Habit, action: str, day: da
 
 async def add_to_counter(update: Update, habit: habits.Habit, day: date, amount: int, card: bool) -> None:
     """+N: дошли до цели — дело сделано, иначе обновляем то же сообщение."""
+    before = habits.marks_of(habit.id).get(day)
+    was_done = before is not None and before.status == "done"
     mark = habits.add_count(habit, day, amount, now())
-    if mark.status == "done" and habit.target and mark.count - amount < habit.target:
-        await show(update, done_text(habit), kb.habit_answered(habit.id, day))
+    if mark.status == "done" and habit.target:
+        text = f"✅ <b>{escape(habit.title)}</b>\n{BEYOND_NORM}" if was_done else done_text(habit)
+        await show(update, text, kb.habit_answered(habit.id, day))
     elif card:
         await show_habit(update, habit.id)
     else:
