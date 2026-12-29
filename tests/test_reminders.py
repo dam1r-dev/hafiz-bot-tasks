@@ -15,7 +15,9 @@ from reminders import (
     in_quiet_hours,
     initial_stage,
     next_reminder,
+    overdue_tasks,
     stage_time,
+    tails_text,
 )
 
 IDX = {s.key: i for i, s in enumerate(STAGES)}
@@ -160,13 +162,13 @@ def test_30m_repeats_every_30_minutes():
 
 # ---------- просрочка ----------
 
-def test_overdue_once_then_daily():
+def test_overdue_only_once():
     t = task(DL, stage=IDX["1h"] + 1)
     r = next_reminder(t, at(12, 20, 18))
     assert r.text.startswith("‼️ <b>Курсовая</b>\nПросрочено, дедлайн был сегодня в 18:00") and r.new_stage == OVERDUE_STAGE
     sent = task(DL, stage=OVERDUE_STAGE, last=at(12, 20, 18))
-    assert next_reminder(sent, at(12, 21, 17, 59)) is None
-    assert next_reminder(sent, at(12, 21, 18)).text.startswith("‼️ <b>Курсовая</b>\nПросрочено")
+    assert next_reminder(sent, at(12, 21, 18)) is None  # суточных повторов нет
+    assert next_reminder(sent, at(12, 27, 12)) is None
 
 
 def test_overdue_respects_quiet_hours():
@@ -190,9 +192,31 @@ def test_digest_groups():
     tasks = [task(at(12, 21, 10), title="Завтрашняя"), task(DL, title="Сегодняшняя"),
              task(at(12, 19, 10), title="Старая"), task(at(12, 25, 10), title="Далёкая")]
     text = digest_text(tasks, at(12, 20, 9))
-    assert text.index("Старая") < text.index("18:00 Сегодняшняя") < text.index("10:00 Завтрашняя")
-    assert "Далёкая" not in text
+    assert text.index("18:00 Сегодняшняя") < text.index("10:00 Завтрашняя")
+    assert "Далёкая" not in text and "Старая" not in text and "Просрочено" not in text
     assert digest_text([task(at(12, 25, 10))], at(12, 20, 9)) is None
+
+
+# ---------- хвосты ----------
+
+def test_tails_yesterday_asks_why_and_counts_days():
+    now = at(12, 20, 9)
+    items = overdue_tasks(
+        [task(at(12, 19, 10), title="Вчерашняя <x>"), task(at(12, 17, 10), title="Давняя"),
+         task(at(12, 21, 10), title="Будущая")], now)
+    text = tails_text(items, now)
+    assert text.startswith("🧾 <b>Хвосты</b>\nВчера не сделал — почему? Сделай сегодня или перенеси.")
+    assert "• Вчерашняя &lt;x&gt; · вчера, 10:00" in text and "Будущая" not in text
+    assert "10:00 · висит 3 дня" in text and text.count("висит") == 1
+    assert text.index("Давняя") < text.index("Вчерашняя")
+
+
+def test_tails_without_yesterday_and_limit():
+    now = at(12, 20, 9)
+    items = [task(at(12, 15, 10), title=f"Дело {i}") for i in range(12)]
+    text = tails_text(items, now)
+    assert "Не сделано вовремя. Сделай сегодня или перенеси." in text
+    assert "висит 5 дней" in text and text.endswith("…и ещё 2") and text.count("•") == 10
 
 
 # ---------- цикл отправки (без Telegram) ----------

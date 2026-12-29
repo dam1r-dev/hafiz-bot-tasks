@@ -81,6 +81,16 @@ def dates(task_id: int, deadline: datetime | None, now: datetime) -> Markup:
     ])
 
 
+def tails(items: list[tuple[int, str]]) -> Markup:
+    """«Хвосты»: по строке на задачу — готово, на сегодня, другая дата."""
+    return Markup([
+        [Button(f"✅ {parsing.shorten(title, 20)}", callback_data=f"tl_done:{task_id}"),
+         Button("📅 Сегодня", callback_data=f"tl_today:{task_id}"),
+         Button("🗓", callback_data=f"move:{task_id}")]
+        for task_id, title in items
+    ])
+
+
 def done(task_id: int) -> Markup:
     return Markup([[Button("↩️ Вернуть", callback_data=f"undo:{task_id}"),
                     Button("📋 К списку", callback_data="list")]])

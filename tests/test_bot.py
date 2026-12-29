@@ -12,6 +12,7 @@ import bot
 import config
 import db
 import keyboards as kb
+import reminders
 
 OWNER = 42
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=config.TZ)  # среда
@@ -329,3 +330,92 @@ def test_post_init_reports_update(chat, monkeypatch):
     chat.telegram.calls.clear()
     chat.loop.run_until_complete(bot.post_init(chat.app))
     assert not [p for name, p in chat.telegram.calls if name == "sendMessage"]
+
+
+# ---------- хвосты ----------
+
+def morning(chat, monkeypatch, at):
+    """Утренний проход фоновой задачи; возвращает отправленные сообщения."""
+    monkeypatch.setattr(bot, "now", lambda: at)
+    chat.telegram.calls.clear()
+
+    class Context:
+        bot = chat.app.bot
+
+    chat.loop.run_until_complete(bot.reminder_job(Context))
+    return [p for name, p in chat.telegram.calls if name == "sendMessage"]
+
+
+def rows(reply):
+    markup = reply["reply_markup"]
+    if isinstance(markup, str):
+        markup = json.loads(markup)
+    return [[(b["text"], b["callback_data"]) for b in row] for row in markup["inline_keyboard"]]
+
+
+def overdue_task(title, when):
+    task_id = db.add_task(title, NOW)
+    db.set_deadline(task_id, when, 9)
+    db.save_reminder_state(task_id, 9, when)  # «Просрочено» уже приходило
+    return task_id
+
+
+def test_tails_sent_once_in_the_morning(chat, monkeypatch):
+    overdue_task("Очень длинное название задачи про отчёт", datetime(2026, 12, 16, 18, 0, tzinfo=config.TZ))
+    sent = morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
+    assert len(sent) == 1 and "Вчера не сделал — почему?" in sent[0]["text"]  # сводке писать не о чем
+    assert rows(sent[0]) == [[("✅ Очень длинное назва…", "tl_done:1"),
+                              ("📅 Сегодня", "tl_today:1"), ("🗓", "move:1")]]
+    assert db.get_meta("last_digest") == "2026-12-17" and db.get_meta("msg:tails")
+    assert morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 1, tzinfo=config.TZ)) == []
+    again = morning(chat, monkeypatch, datetime(2026, 12, 18, 9, 0, tzinfo=config.TZ))
+    assert len(again) == 1 and "висит 2 дня" in again[0]["text"]
+    assert [name for name, _ in chat.telegram.calls] == ["sendMessage", "deleteMessage"]
+
+
+def test_tails_follow_digest_and_retry_on_failure(chat, monkeypatch):
+    overdue_task("Старое", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
+    chat.say("Новое завтра 17:00")
+    at = datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ)
+    db.save_reminder_state(2, 3, NOW)
+    monkeypatch.setattr(bot, "now", lambda: at)
+
+    class Context:
+        bot = chat.app.bot
+
+    chat.telegram.fail.add("sendMessage")
+    with pytest.raises(NetworkError):
+        chat.loop.run_until_complete(bot.reminder_job(Context))
+    assert db.get_meta("last_digest") is None
+    chat.telegram.fail.clear()
+    texts = [p["text"] for p in morning(chat, monkeypatch, at)]
+    digest = next(i for i, t in enumerate(texts) if "Доброе утро" in t)
+    assert "Хвосты" in texts[digest + 1] and "Старое" not in texts[digest]
+
+
+def test_tails_today_keeps_time_or_2359(chat, monkeypatch):
+    overdue_task("Вечер", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
+    overdue_task("Утро", datetime(2026, 12, 15, 8, 0, tzinfo=config.TZ))
+    reply = chat.press("tl_today:1")
+    assert deadline(1) == datetime(2026, 12, 16, 18, 0, tzinfo=config.TZ)
+    assert "Хвосты" in reply["text"] and "• Утро" in reply["text"] and "• Вечер" not in reply["text"]
+    assert [data for row in rows(reply) for _, data in row] == ["tl_done:2", "tl_today:2", "move:2"]
+    row = db.get_task(1)
+    assert row["reminder_stage"] == reminders.initial_stage(deadline(1), NOW) and row["last_reminder_at"] is None
+    reply = chat.press("tl_today:2")
+    assert deadline(2) == datetime(2026, 12, 16, 23, 59, tzinfo=config.TZ)
+    assert "Хвостов нет, машаАллах! 🎉" in reply["text"]
+    # старая кнопка не тянет перенесённую задачу обратно на сегодня
+    db.set_deadline(1, datetime(2026, 12, 20, 18, 0, tzinfo=config.TZ), 0)
+    chat.press("tl_today:1")
+    assert deadline(1).day == 20
+
+
+def test_tails_done(chat):
+    overdue_task("Первое", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
+    overdue_task("Второе", datetime(2026, 12, 15, 19, 0, tzinfo=config.TZ))
+    reply = chat.press("tl_done:1")
+    assert db.get_task(1)["done_at"] and "• Второе" in reply["text"] and "• Первое" not in reply["text"]
+    reply = chat.press("tl_done:2")
+    assert "Хвостов нет, машаАллах! 🎉" in reply["text"] and not reply.get("reply_markup")
+    assert "Хвостов нет" in chat.press("tl_done:2")["text"]  # повторное нажатие безвредно

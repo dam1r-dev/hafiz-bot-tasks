@@ -44,11 +44,11 @@ MORNING_TIME = time(10, 0)
 QUIET_START = time(23, 0)
 QUIET_END = time(7, 0)
 REPEAT_LAST_EVERY = timedelta(minutes=30)
-OVERDUE_EVERY = timedelta(days=1)
 
 DIGEST_FROM = time(9, 0)
 DIGEST_UNTIL = time(12, 0)  # если бот включили позже, утренняя сводка уже не нужна
 DIGEST_MAX_LINES = 10
+TAILS_MAX = 10
 
 
 @dataclass(frozen=True)
@@ -111,7 +111,7 @@ def next_reminder(task: TaskState, now: datetime) -> Reminder | None:
     if now >= deadline:
         if in_quiet_hours(now):
             return None
-        if stage < OVERDUE_STAGE or last is None or now - last >= OVERDUE_EVERY:
+        if stage < OVERDUE_STAGE:  # один раз; дальше — утренние «Хвосты»
             return Reminder(task.id, overdue_text(task, now), OVERDUE_STAGE)
         return None
 
@@ -163,39 +163,63 @@ def digest_due(now: datetime, last_date: str | None) -> bool:
 def digest_text(
     tasks: list[TaskState], now: datetime, today_habits: list[str] | None = None
 ) -> str | None:
-    """Расписание на сегодня, просроченное, сегодня и завтра. None — если писать не о чем."""
+    """Расписание на сегодня, задачи на сегодня и завтра. None — если писать не о чем.
+
+    Просроченное сюда не входит: о нём отдельное сообщение «Хвосты».
+    """
     now = now.astimezone(TZ)
-    overdue, today, tomorrow = [], [], []
+    today, tomorrow = [], []
     for task in sorted(tasks, key=lambda t: t.deadline):
         days = (task.deadline.astimezone(TZ).date() - now.date()).days
         if task.deadline <= now:
-            overdue.append(task)
-        elif days == 0:
+            continue
+        if days == 0:
             today.append(task)
         elif days == 1:
             tomorrow.append(task)
-    if not (overdue or today or tomorrow or today_habits):
+    if not (today or tomorrow or today_habits):
         return None
 
     blocks = ["☀️ <b>Доброе утро! План на сегодня</b>"]
     if today_habits:
         blocks.append("\n".join(["<b>🔁 Расписание</b>", *today_habits]))
-    for header, group in (
-        ("‼️ Просрочено", overdue), ("📌 Сегодня", today), ("Завтра", tomorrow),
-    ):
+    for header, group in (("📌 Сегодня", today), ("Завтра", tomorrow)):
         if not group:
             continue
         lines = [f"<b>{header}</b>"]
         for t in group[:DIGEST_MAX_LINES]:
             title = escape(parsing.shorten(t.title, 60))
-            if group is overdue:
-                lines.append(f"• {title} · {parsing.format_when(t.deadline, now)}")
-            else:
-                lines.append(f"• {t.deadline.astimezone(TZ):%H:%M} {title}")
+            lines.append(f"• {t.deadline.astimezone(TZ):%H:%M} {title}")
         if len(group) > DIGEST_MAX_LINES:
             lines.append(f"…и ещё {len(group) - DIGEST_MAX_LINES}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
+
+
+# ---------- хвосты ----------
+
+def overdue_tasks(tasks: list[TaskState], now: datetime) -> list[TaskState]:
+    """Невыполненные с прошедшим сроком, самые старые сверху."""
+    return sorted((t for t in tasks if t.deadline <= now), key=lambda t: t.deadline)
+
+
+def tails_text(overdue: list[TaskState], now: datetime) -> str:
+    """Утренний разбор несделанного; overdue — непустой результат overdue_tasks."""
+    now = now.astimezone(TZ)
+    ages = [(now.date() - t.deadline.astimezone(TZ).date()).days for t in overdue]
+    question = (
+        "Вчера не сделал — почему? Сделай сегодня или перенеси." if 1 in ages
+        else "Не сделано вовремя. Сделай сегодня или перенеси."
+    )
+    lines = []
+    for task, days in zip(overdue[:TAILS_MAX], ages):
+        line = f"• {escape(parsing.shorten(task.title, 60))} · {parsing.format_when(task.deadline, now)}"
+        if days >= 2:
+            line += f" · висит {days} {parsing.plural(days, ('день', 'дня', 'дней'))}"
+        lines.append(line)
+    if len(overdue) > TAILS_MAX:
+        lines.append(f"…и ещё {len(overdue) - TAILS_MAX}")
+    return "\n".join([f"🧾 <b>Хвосты</b>\n{question}\n", *lines])
 
 
 # ---------- цикл проверки ----------
@@ -231,8 +255,12 @@ async def check_and_send(now: datetime, send: Callable[[Reminder], Awaitable[Non
     return sent
 
 
-async def check_digest(now: datetime, send: Callable[[str], Awaitable[None]]) -> bool:
-    """Отправляет утреннюю сводку, если пора. Ошибка отправки — повтор через минуту."""
+async def check_digest(
+    now: datetime,
+    send: Callable[[str], Awaitable[None]],
+    send_tails: Callable[[str, list[TaskState]], Awaitable[None]] | None = None,
+) -> bool:
+    """Отправляет утреннюю сводку и «Хвосты», если пора. Ошибка отправки — повтор через минуту."""
     import db
     import habits
 
@@ -242,5 +270,8 @@ async def check_digest(now: datetime, send: Callable[[str], Awaitable[None]]) ->
     text = digest_text(tasks, now, habits.today_lines(now))
     if text is not None:
         await send(text)
+    overdue = overdue_tasks(tasks, now) if send_tails else []
+    if overdue:
+        await send_tails(tails_text(overdue, now), overdue)
     db.set_meta("last_digest", now.astimezone(TZ).date().isoformat())
-    return text is not None
+    return text is not None or bool(overdue)

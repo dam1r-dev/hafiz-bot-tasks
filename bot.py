@@ -271,6 +271,38 @@ async def mark_done(update: Update, task) -> None:
     await show(update, f"✅ Готово: <s>{escape(task['title'])}</s>{note}", kb.done(task["id"]))
 
 
+# ---------- хвосты ----------
+
+def tails_markup(overdue: list[reminders.TaskState]):
+    return kb.tails([(t.id, t.title) for t in overdue[:reminders.TAILS_MAX]])
+
+
+async def handle_tails_button(update: Update, action: str, task_id: int) -> None:
+    task = db.get_task(task_id)
+    current = now()
+    header = ""
+    if task is not None and action == "tl_done":
+        if db.set_done(task_id, current):
+            header = f"✅ {escape(task['title'])}{next_time_note(task_id)}"
+    elif task is not None and not task["done_at"]:
+        old = db.from_iso(task["deadline_at"])
+        # Старая кнопка не должна тянуть на сегодня уже перенесённую задачу.
+        if old is not None and old <= current:
+            new = datetime.combine(current.date(), old.astimezone(config.TZ).time(), tzinfo=config.TZ)
+            if new <= current:
+                new = datetime.combine(current.date(), time(23, 59), tzinfo=config.TZ)
+            apply_deadline(task_id, new)
+            header = f"📅 {escape(task['title'])} — {parsing.format_when(new, current)}"
+
+    tasks = [reminders.state_from_row(row) for row in db.tasks_for_reminders()]
+    overdue = reminders.overdue_tasks(tasks, current)
+    text = reminders.tails_text(overdue, current) if overdue else "Хвостов нет, машаАллах! 🎉"
+    await show(
+        update, f"{header}\n\n{text}" if header else text,
+        tails_markup(overdue) if overdue else None,
+    )
+
+
 # ---------- сегодня ----------
 
 async def show_today(update: Update, header: str = "") -> None:
@@ -720,6 +752,8 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         task = db.get_task(args[0])
         note = next_time_note(task["id"]) if task and db.set_done(task["id"], now()) else ""
         await show_today(update, f"✅ {escape(task['title'])}{note}" if task else "Этой задачи уже нет.")
+    elif action in ("tl_done", "tl_today"):
+        await handle_tails_button(update, action, args[0])
     elif action == "rs_no":
         await show(update, "Отменено, ничего не менял.")
     elif action == "pickdone":
@@ -1179,6 +1213,9 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     async def send_digest(text: str) -> None:
         await send_replacing(bot_, "msg:digest", text, kb.to_today())
 
+    async def send_tails(text: str, overdue: list[reminders.TaskState]) -> None:
+        await send_replacing(bot_, "msg:tails", text, tails_markup(overdue))
+
     async def send_weekly(text: str, image: bytes) -> None:
         await send_report(bot_, text, image)
 
@@ -1210,7 +1247,7 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await habits.check_monthly(now(), send_weekly)
     await habits.check_fasting_eve(now(), send_fast_eve)
     await habits.check_iftar(now(), send_iftar)
-    await reminders.check_digest(now(), send_digest)
+    await reminders.check_digest(now(), send_digest, send_tails)
 
     async def send_backup(data: bytes, name: str) -> None:
         await bot_.send_document(
