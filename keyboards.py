@@ -304,6 +304,7 @@ def today(items: list[tuple[str, str]], fix: bool = False, quiet: bool = False) 
                  Button("🔔 Обычно" if quiet else "🔕 Тише", callback_data="quiet")])
     rows.append([Button("📋 Задачи", callback_data="list"),
                  Button("🔁 Расписание", callback_data="habits")])
+    rows.append([Button("🤖 Спросить", callback_data="ask")])
     return Markup(rows)
 
 

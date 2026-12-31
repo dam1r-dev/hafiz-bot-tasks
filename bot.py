@@ -9,7 +9,7 @@ from html import escape, unescape
 from pathlib import Path
 
 from telegram import BotCommand, InputProfilePhotoStatic, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
@@ -21,6 +21,7 @@ from telegram.ext import (
     filters,
 )
 
+import ai
 import backup
 import config
 import dayview
@@ -78,6 +79,7 @@ DESCRIPTION = (
 SHORT_DESCRIPTION = "Хафиз помнит твои дедлайны"
 COMMANDS = [
     ("today", "Что сегодня"), ("list", "Мои задачи"), ("schedule", "Расписание"), ("add", "Новая задача"), ("done", "Отметить готовое"),
+    ("ask", "Спросить AI"),
     ("categories", "Категории"), ("backup", "Копия базы"), ("restore", "Восстановить из копии"),
     ("help", "Как пользоваться"),
 ]
@@ -179,6 +181,35 @@ async def show_categories(update: Update, header: str = "") -> None:
     cats = db.list_categories()
     text = "📁 <b>Категории</b>\n" + ("\n".join(f"• {escape(c['name'])}" for c in cats) or "Пока пусто.")
     await show(update, (f"{header}\n\n" if header else "") + text, kb.categories(cats))
+
+
+# ---------- AI ----------
+
+async def answer_question(update: Update, context, question: str) -> None:
+    try:
+        await update.effective_chat.send_action(ChatAction.TYPING)
+    except TelegramError:
+        pass  # без «печатает…» тоже ответим
+    await update.effective_chat.send_message(await ai.ask(question, context.user_data, now()))
+
+
+async def ask_ai(update: Update, context, question: str) -> None:
+    """Модель думает до пары минут: кнопки и сообщения в это время должны работать."""
+    context.user_data.pop("pending", None)
+    coroutine = answer_question(update, context, question)
+    if context.application.running:
+        context.application.create_task(coroutine, update=update)
+    else:
+        await coroutine
+
+
+async def wait_question(update: Update, context) -> None:
+    """Следующий текст уйдёт в AI. Отдельное сообщение, чтобы «Сегодня» осталось на месте."""
+    if not ai.enabled():
+        await update.effective_chat.send_message(ai.OFF)
+        return
+    context.user_data["pending"] = {"kind": "ai"}
+    await update.effective_chat.send_message(ai.PROMPT)
 
 
 # ---------- действия ----------
@@ -742,6 +773,8 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show_today(update)
     elif action == "quiet":
         await show_today(update, toggle_quiet())
+    elif action == "ask":
+        await wait_question(update, context)
     elif action == "dayimg":
         await send_replacing(update.get_bot(), "msg:dayimg", "", photo=dayview.image(now()))
     elif action in ("t_h", "t_hx"):
@@ -958,7 +991,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if text.lower().strip(".!") in YES:
             await show(update, "👍")  # привычка подтверждать дату словом «да»
             return
+        if text.endswith("?") and ai.enabled():
+            await ask_ai(update, context, text)
+            return
         await create(update, context, text)
+        return
+
+    if pending["kind"] == "ai":
+        await ask_ai(update, context, text)
         return
 
     if pending["kind"] == "h_new":
@@ -1119,6 +1159,18 @@ async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 # ---------- копия базы ----------
+
+async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    question = " ".join(context.args).strip()
+    if question.lower() == "сброс":
+        ai.forget(context.user_data)
+        await show(update, ai.FORGOT)
+    elif question:
+        await ask_ai(update, context, question)
+    else:
+        await wait_question(update, context)
+
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
@@ -1384,7 +1436,7 @@ def build_app(request=None) -> Application:
         "today": cmd_today, "quiet": cmd_quiet, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
-        "backup": cmd_backup, "restore": cmd_restore, "update": cmd_update,
+        "backup": cmd_backup, "restore": cmd_restore, "update": cmd_update, "ask": cmd_ask,
     }
     new_message = filters.UpdateType.MESSAGE  # правка старого сообщения не создаёт задачу
     for name, func in handlers.items():

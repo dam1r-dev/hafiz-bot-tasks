@@ -126,6 +126,7 @@ def chat(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(config, "BOT_TOKEN", "123:fake")
     monkeypatch.setattr(config, "OWNER_CHAT_ID", OWNER)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "")  # настоящий ключ из .env тестам не нужен
     monkeypatch.setattr(bot, "now", lambda: NOW)
     db.init_db()
     loop = asyncio.new_event_loop()

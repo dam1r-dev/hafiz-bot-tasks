@@ -16,6 +16,12 @@ OWNER_CHAT_ID: int | None = int(_owner) if _owner.lstrip("-").isdigit() else Non
 
 CHECK_INTERVAL_SEC = 60
 
+# AI-помощник: без ключа выключен
+OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODELS: tuple[str, ...] = tuple(
+    m.strip() for m in os.getenv("OPENROUTER_MODELS", "").split(",") if m.strip()
+)
+
 
 def validate() -> None:
     """Падает с понятным сообщением, если обязательные переменные не заданы."""

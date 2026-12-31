@@ -360,7 +360,7 @@ def test_chat_today(chat):  # noqa: F811
         reply = chat.press(buttons(reply)[label])
     assert "Сделано 5 из 5, машаАллах! 🎉" in reply["text"]
     assert list(buttons(reply)) == [
-        "✏️ Исправить отметку", "🖼 День", "🔕 Тише", "📋 Задачи", "🔁 Расписание"]
+        "✏️ Исправить отметку", "🖼 День", "🔕 Тише", "📋 Задачи", "🔁 Расписание", "🤖 Спросить"]
 
 
 def test_chat_missed(chat):  # noqa: F811
