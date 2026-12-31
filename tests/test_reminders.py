@@ -37,18 +37,15 @@ DL = at(12, 20, 18)
 
 # ---------- время ступеней ----------
 
-def test_day_stages_at_10am():
-    assert stage_time(DL, IDX["5d"]) == at(12, 15, 10)
-    assert stage_time(DL, IDX["3d"]) == at(12, 17, 10)
+def test_only_three_stages():
+    assert [s.key for s in STAGES] == ["1d", "3h", "30m"]
     assert stage_time(DL, IDX["1d"]) == at(12, 19, 10)
-
-
-def test_hour_stages():
-    assert stage_time(DL, IDX["12h"]) == at(12, 20, 7)   # 06:00 — тихие часы → 07:00
-    assert stage_time(DL, IDX["6h"]) == at(12, 20, 12)
     assert stage_time(DL, IDX["3h"]) == at(12, 20, 15)
-    assert stage_time(DL, IDX["1h"]) == at(12, 20, 17)
     assert stage_time(DL, IDX["30m"]) == at(12, 20, 17, 30)
+
+
+def test_3h_in_quiet_hours_moves_to_7():
+    assert stage_time(at(12, 20, 9), IDX["3h"]) == at(12, 20, 7)
 
 
 def test_stage_times_are_ordered_for_normal_deadline():
@@ -73,24 +70,23 @@ def test_defer_quiet():
 def test_30m_stage_ignores_quiet_hours():
     dl = at(12, 21, 3)                           # дедлайн в 03:00
     assert stage_time(dl, IDX["30m"]) == at(12, 21, 2, 30)
-    r = next_reminder(task(dl, stage=IDX["6h"] + 1), at(12, 21, 2, 30))
+    r = next_reminder(task(dl, stage=IDX["3h"] + 1), at(12, 21, 2, 30))
     assert r is not None and "30 минут" in r.text
     assert r.new_stage == ALL_STAGES_DONE
 
 
 def test_quiet_stage_waits_until_7():
-    dl = at(12, 21, 12)                          # 12h → 00:00, 6h → 06:00
-    t = task(dl, stage=IDX["12h"])
-    assert next_reminder(t, at(12, 21, 0, 30)) is None
+    dl = at(12, 21, 9)                           # 3h → 06:00
+    t = task(dl, stage=IDX["3h"])
     assert next_reminder(t, at(12, 21, 6, 30)) is None
     r = next_reminder(t, at(12, 21, 7))
-    assert r is not None and "Через 5 часов" in r.text   # 12h и 6h сошлись в 07:00 → одна, ближайшая
+    assert r is not None and "Через 2 часа" in r.text
 
 
 def test_missed_window_at_night_waits_until_morning():
-    dl = at(12, 21, 23, 50)                      # 3h → 20:50, 1h → 22:50, 30m → 23:20
+    dl = at(12, 21, 23, 50)                      # 3h → 20:50, 30m → 23:20
     t = task(dl, stage=IDX["3h"])                # бот лежал, включился в 23:10
-    assert next_reminder(t, at(12, 21, 23, 10)) is None   # 1h пропущена, ночь — молчим
+    assert next_reminder(t, at(12, 21, 23, 10)) is None   # 3h пропущена, ночь — молчим
     r = next_reminder(t, at(12, 21, 23, 20))     # а 30m приходит всегда
     assert r is not None and "30 минут" in r.text
 
@@ -98,8 +94,8 @@ def test_missed_window_at_night_waits_until_morning():
 # ---------- пропуск прошедших ступеней ----------
 
 def test_initial_stage_skips_passed():
-    created = at(12, 16, 12)                     # после 5d (15.12 10:00), до 3d (17.12 10:00)
-    assert initial_stage(DL, created) == IDX["3d"]
+    created = at(12, 19, 12)                     # после 1d (19.12 10:00), до 3h
+    assert initial_stage(DL, created) == IDX["3h"]
 
 
 def test_initial_stage_nothing_passed():
@@ -118,52 +114,45 @@ def test_skipped_stage_is_not_sent():
 
 
 def test_regular_stage_sent_once():
-    t = task(DL, stage=IDX["3d"])
-    r = next_reminder(t, at(12, 17, 10))
-    assert r.text == "🗓 <b>Курсовая</b>\nДедлайн через 3 дня · вс, 20 декабря в 18:00"
-    assert r.new_stage == IDX["3d"] + 1
-    t2 = task(DL, stage=r.new_stage, last=at(12, 17, 10))
-    assert next_reminder(t2, at(12, 17, 10, 1)) is None
+    t = task(DL, stage=0)
+    r = next_reminder(t, at(12, 19, 10))
+    assert r.text == "⏰ <b>Курсовая</b>\nДедлайн завтра в 18:00" and r.new_stage == 1
+    t2 = task(DL, stage=r.new_stage, last=at(12, 19, 10))
+    assert next_reminder(t2, at(12, 19, 10, 1)) is None
 
 
 def test_catch_up_sends_only_closest_stage():
-    # бот лежал с 16.12, включился 20.12 в 13:00: прошли 3d, 1d, 12h, 6h
-    t = task(DL, stage=IDX["3d"])
-    r = next_reminder(t, at(12, 20, 13))
-    assert r.text == "❗️ <b>Курсовая</b>\nЧерез 5 часов · сегодня в 18:00"
-    assert r.new_stage == IDX["6h"] + 1
+    r = next_reminder(task(DL, stage=0), at(12, 20, 16))  # прошли 1d и 3h
+    assert r.text == "❗️ <b>Курсовая</b>\nЧерез 2 часа · сегодня в 18:00"
+    assert r.new_stage == IDX["3h"] + 1
 
 
 def test_stage_texts():
     def text(stage, now):
         return next_reminder(task(DL, IDX[stage]), now).text
 
-    assert text("1d", at(12, 19, 10)) == "⏰ <b>Курсовая</b>\nДедлайн завтра в 18:00"
-    assert text("1h", at(12, 20, 17)) == "🚨 <b>Курсовая</b>\nЧерез час · сегодня в 18:00"
     assert text("30m", at(12, 20, 17, 30)) == "🚨 <b>Курсовая</b>\nЧерез 30 минут · сегодня в 18:00"
     # пришло с опозданием — срок всё равно настоящий
-    assert "Через 40 минут" in text("1h", at(12, 20, 17, 20))
-    # проверка раз в минуту: секунды опоздания не превращаются в «5 часов 59 минут»
-    assert "Через 6 часов" in text("6h", at(12, 20, 12, 0) + timedelta(seconds=40))
+    assert "Через 20 минут" in text("30m", at(12, 20, 17, 40))
+    # проверка раз в минуту: секунды опоздания не превращаются в «2 часа 59 минут»
+    assert "Через 3 часа" in text("3h", at(12, 20, 15, 0) + timedelta(seconds=40))
 
 
 def test_title_is_escaped():
-    r = next_reminder(task(DL, IDX["1h"], title="a<b & c"), at(12, 20, 17))
+    r = next_reminder(task(DL, IDX["30m"], title="a<b & c"), at(12, 20, 17, 30))
     assert "a&lt;b &amp; c" in r.text
 
 
-def test_30m_repeats_every_30_minutes():
-    dl = at(12, 20, 18)
-    t = task(dl, stage=ALL_STAGES_DONE, last=at(12, 20, 17, 0))
-    assert next_reminder(t, at(12, 20, 17, 29)) is None
-    r = next_reminder(t, at(12, 20, 17, 30))
-    assert r is not None and "30 минут" in r.text and r.new_stage == ALL_STAGES_DONE
+def test_30m_does_not_repeat():
+    t = task(DL, stage=ALL_STAGES_DONE, last=at(12, 20, 17, 0))
+    assert next_reminder(t, at(12, 20, 17, 30)) is None
+    assert next_reminder(t, at(12, 20, 17, 59)) is None
 
 
 # ---------- просрочка ----------
 
 def test_overdue_only_once():
-    t = task(DL, stage=IDX["1h"] + 1)
+    t = task(DL, stage=IDX["30m"])
     r = next_reminder(t, at(12, 20, 18))
     assert r.text.startswith("‼️ <b>Курсовая</b>\nПросрочено, дедлайн был сегодня в 18:00") and r.new_stage == OVERDUE_STAGE
     sent = task(DL, stage=OVERDUE_STAGE, last=at(12, 20, 18))
@@ -236,10 +225,10 @@ def test_check_and_send_updates_db(tmp_path, monkeypatch):
     async def send(reminder):
         sent.append(reminder)
 
-    assert asyncio.run(reminders.check_and_send(at(12, 17, 10), send)) == 1
-    assert asyncio.run(reminders.check_and_send(at(12, 17, 10, 1), send)) == 0
-    assert db.get_task(tid)["reminder_stage"] == IDX["3d"] + 1
-    db.set_done(tid, at(12, 17, 11))
+    assert asyncio.run(reminders.check_and_send(at(12, 19, 10), send)) == 1
+    assert asyncio.run(reminders.check_and_send(at(12, 19, 10, 1), send)) == 0
+    assert db.get_task(tid)["reminder_stage"] == IDX["1d"] + 1
+    db.set_done(tid, at(12, 19, 11))
     assert asyncio.run(reminders.check_and_send(at(12, 20, 17, 30), send)) == 0
     assert len(sent) == 1
 

@@ -3,9 +3,9 @@
 Telegram здесь не используется: `check_and_send` получает асинхронную функцию отправки.
 Тексты размечены HTML (<b>), названия задач экранируются.
 
-reminder_stage в БД — сколько ступеней уже обработано (0..8):
-  0 — ничего не отправлено, 8 — отправлена ступень «30 минут»,
-  OVERDUE_STAGE (9) — отправлено «Просрочено».
+reminder_stage в БД — сколько ступеней уже обработано (0..3):
+  0 — ничего не отправлено, 3 — отправлена ступень «30 минут»,
+  OVERDUE_STAGE (4) — отправлено «Просрочено».
 """
 import logging
 from dataclasses import dataclass
@@ -27,23 +27,17 @@ class Stage:
 
 
 STAGES: tuple[Stage, ...] = (
-    Stage("5d", timedelta(days=5), True),
-    Stage("3d", timedelta(days=3), True),
     Stage("1d", timedelta(days=1), True),
-    Stage("12h", timedelta(hours=12), False),
-    Stage("6h", timedelta(hours=6), False),
     Stage("3h", timedelta(hours=3), False),
-    Stage("1h", timedelta(hours=1), False),
     Stage("30m", timedelta(minutes=30), False),
 )
 LAST_STAGE = len(STAGES) - 1          # индекс ступени «30 минут»
-ALL_STAGES_DONE = len(STAGES)         # 8
-OVERDUE_STAGE = len(STAGES) + 1       # 9
+ALL_STAGES_DONE = len(STAGES)         # 3
+OVERDUE_STAGE = len(STAGES) + 1       # 4
 
 MORNING_TIME = time(10, 0)
 QUIET_START = time(23, 0)
 QUIET_END = time(7, 0)
-REPEAT_LAST_EVERY = timedelta(minutes=30)
 
 DIGEST_FROM = time(9, 0)
 DIGEST_UNTIL = time(12, 0)  # если бот включили позже, утренняя сводка уже не нужна
@@ -106,7 +100,6 @@ def next_reminder(task: TaskState, now: datetime) -> Reminder | None:
     now = now.astimezone(TZ)
     deadline = task.deadline.astimezone(TZ)
     stage = task.reminder_stage
-    last = task.last_reminder_at
 
     if now >= deadline:
         if in_quiet_hours(now):
@@ -121,9 +114,6 @@ def next_reminder(task: TaskState, now: datetime) -> Reminder | None:
         if index != LAST_STAGE and in_quiet_hours(now):
             return None  # бот проспал окно и сейчас ночь — ждём 07:00
         return Reminder(task.id, stage_text(index, task, now), index + 1)
-
-    if stage == ALL_STAGES_DONE and last is not None and now - last >= REPEAT_LAST_EVERY:
-        return Reminder(task.id, stage_text(LAST_STAGE, task, now), ALL_STAGES_DONE)
     return None
 
 
@@ -136,12 +126,11 @@ def stage_text(index: int, task: TaskState, now: datetime) -> str:
 
     if stage.morning:
         days = (deadline.date() - now.astimezone(TZ).date()).days
-        icon = "⏰" if stage.key == "1d" else "🗓"
         if days <= 1:
-            return f"{icon} {title}\nДедлайн {when}"
-        return f"{icon} {title}\nДедлайн через {days} {parsing.plural(days, ('день', 'дня', 'дней'))} · {when}"
+            return f"⏰ {title}\nДедлайн {when}"
+        return f"⏰ {title}\nДедлайн через {days} {parsing.plural(days, ('день', 'дня', 'дней'))} · {when}"
 
-    icon = {"12h": "⏰", "6h": "❗️", "3h": "❗️"}.get(stage.key, "🚨")
+    icon = "❗️" if stage.key == "3h" else "🚨"
     left = parsing.format_in(deadline - now)
     left = "час" if left == "1 час" else left
     return f"{icon} {title}\nЧерез {left} · {when}"
@@ -240,6 +229,8 @@ async def check_and_send(now: datetime, send: Callable[[Reminder], Awaitable[Non
     """Одна проверка: отправляет нужные напоминания, возвращает их число."""
     import db
 
+    if db.is_quiet():
+        return 0  # ступени не двигаем: после тихого режима придёт ближайшая
     sent = 0
     for row in db.tasks_for_reminders():
         reminder = next_reminder(state_from_row(row), now)
@@ -256,11 +247,12 @@ async def check_and_send(now: datetime, send: Callable[[Reminder], Awaitable[Non
 
 
 async def check_digest(
-    now: datetime,
-    send: Callable[[str], Awaitable[None]],
-    send_tails: Callable[[str, list[TaskState]], Awaitable[None]] | None = None,
+    now: datetime, send: Callable[[str, list[TaskState]], Awaitable[None]]
 ) -> bool:
-    """Отправляет утреннюю сводку и «Хвосты», если пора. Ошибка отправки — повтор через минуту."""
+    """Утреннее сообщение, одно: сводка и под ней «Хвосты». Ошибка отправки — повтор через минуту.
+
+    send получает текст и просроченные задачи (для кнопок).
+    """
     import db
     import habits
 
@@ -268,10 +260,9 @@ async def check_digest(
         return False
     tasks = [state_from_row(row) for row in db.tasks_for_reminders()]
     text = digest_text(tasks, now, habits.today_lines(now))
-    if text is not None:
-        await send(text)
-    overdue = overdue_tasks(tasks, now) if send_tails else []
-    if overdue:
-        await send_tails(tails_text(overdue, now), overdue)
+    overdue = overdue_tasks(tasks, now)
+    blocks = [b for b in (text, tails_text(overdue, now) if overdue else None) if b]
+    if blocks:
+        await send("\n\n".join(blocks), overdue)
     db.set_meta("last_digest", now.astimezone(TZ).date().isoformat())
-    return text is not None or bool(overdue)
+    return bool(blocks)

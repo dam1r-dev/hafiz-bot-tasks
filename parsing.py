@@ -40,6 +40,7 @@ _WEEKDAYS = {
     for form in forms.split()
 }
 _WEEKDAYS_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_WEEKDAYS_FULL = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
 _RELATIVE_DAYS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 _FILLER = {"в", "во", "до", "к", "на"}
 _MAX_DATE_TOKENS = 6  # «до 17 декабря 2027 в 18:00»
@@ -390,6 +391,11 @@ def is_fasting(title: str) -> bool:
 
 def weekday_name(day: date) -> str:
     return _WEEKDAYS_SHORT[day.weekday()].capitalize()
+
+
+def format_day(day: date) -> str:
+    """«Вторник, 30 декабря» — заголовок картинки дня."""
+    return f"{_WEEKDAYS_FULL[day.weekday()]}, {day.day} {_MONTHS_GEN[day.month - 1]}"
 
 
 def format_in(delta: timedelta) -> str:

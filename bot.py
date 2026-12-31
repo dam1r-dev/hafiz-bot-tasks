@@ -5,7 +5,7 @@ import os
 import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 from telegram import BotCommand, InputProfilePhotoStatic, Update
@@ -23,6 +23,7 @@ from telegram.ext import (
 
 import backup
 import config
+import dayview
 import db
 import habits
 import keyboards as kb
@@ -40,6 +41,9 @@ NO_CATEGORY = "Без категории"
 MAX_TITLE = 200
 MAX_LISTED = 30
 CAPTION_LIMIT = 1000
+PHOTO_CAPTION_MAX = 1024  # жёсткий лимит Telegram, в единицах UTF-16 без разметки
+QUIET_ON = "🔕 Тихий режим: днём молчу, утром и в 22:00 пишу."
+QUIET_OFF = "🔔 Обычный режим."
 DATE_HINT = "Например: <i>завтра 18:00</i>, <i>пятница</i>, <i>17.12</i>, <i>17 декабря 9:30</i>"
 NEW_HINT = "Напиши задачу и срок одним сообщением.\nНапример: <i>Сдать отчёт завтра 17:00</i>"
 HABIT_HINT = (
@@ -55,8 +59,8 @@ HELP = (
     "Просто напиши задачу и срок:\n"
     "<i>Сдать отчёт завтра 17:00</i>\n"
     "<i>Позвонить в банк в пятницу</i>\n\n"
-    "Напомню за 5, 3 и 1 день, потом за 12, 6, 3 часа, за час и за 30 минут. "
-    "Утром в 9:00 пришлю план на день.\n\n"
+    "Напомню за день, за 3 часа и за 30 минут. "
+    "Утром в 9:00 пришлю план с картинкой дня. /quiet — тихий режим.\n\n"
     "Для повторяющихся дел назови дни:\n"
     "<i>Таджвид каждый день 20:00</i>\n"
     "<i>Тренировка пн, ср, пт 19:00</i>\n"
@@ -297,10 +301,21 @@ async def handle_tails_button(update: Update, action: str, task_id: int) -> None
     tasks = [reminders.state_from_row(row) for row in db.tasks_for_reminders()]
     overdue = reminders.overdue_tasks(tasks, current)
     text = reminders.tails_text(overdue, current) if overdue else "Хвостов нет, машаАллах! 🎉"
-    await show(
-        update, f"{header}\n\n{text}" if header else text,
-        tails_markup(overdue) if overdue else None,
-    )
+    text = f"{header}\n\n{text}" if header else text
+    markup = tails_markup(overdue) if overdue else None
+    message = update.callback_query.message
+    if not getattr(message, "photo", None):
+        await show(update, text, markup)
+        return
+    # Утреннюю картинку не трогаем: разбор переезжает в отдельное текстовое сообщение.
+    bot_ = update.get_bot()
+    if db.get_meta("msg:tails") == str(message.message_id):
+        db.delete_meta("msg:tails")
+        try:
+            await update.callback_query.edit_message_reply_markup(kb.morning([]))
+        except TelegramError:
+            pass
+    await send_replacing(bot_, "msg:tails", text, markup)
 
 
 # ---------- сегодня ----------
@@ -355,9 +370,10 @@ async def show_today(update: Update, header: str = "") -> None:
 
     title = f"☀️ <b>Сегодня, {parsing.format_dt(current).rsplit(',', 1)[0]}</b>"
     blocks = [f"{header}\n\n{title}" if header else title]
+    quiet = db.is_quiet()
     if not total:
         blocks.append(f"На сегодня ничего нет 🎉\n\n{NEW_HINT}")
-        await show(update, "\n\n".join(blocks), kb.today([]))
+        await show(update, "\n\n".join(blocks), kb.today([], quiet=quiet))
         return
     if overdue:
         blocks.append("<b>Просрочено</b>\n" + "\n".join(o[1] for o in overdue))
@@ -367,7 +383,16 @@ async def show_today(update: Update, header: str = "") -> None:
         blocks.append(f"Сделано {done} из {total}. Отметить 👇")
     else:
         blocks.append(f"Сделано {done} из {total}" + (", машаАллах! 🎉" if done == total else ""))
-    await show(update, "\n\n".join(blocks), kb.today(buttons, fix=bool(today_marked())))
+    await show(update, "\n\n".join(blocks), kb.today(buttons, fix=bool(today_marked()), quiet=quiet))
+
+
+def toggle_quiet() -> str:
+    """Переключает тихий режим, возвращает ответ."""
+    if db.is_quiet():
+        db.delete_meta("quiet")
+        return QUIET_OFF
+    db.set_meta("quiet", "1")
+    return QUIET_ON
 
 
 def today_marked() -> list[tuple[str, str]]:
@@ -715,6 +740,10 @@ async def handle_button(update: Update, context, action: str, args: list[int]) -
         await show_list(update)
     elif action == "today":
         await show_today(update)
+    elif action == "quiet":
+        await show_today(update, toggle_quiet())
+    elif action == "dayimg":
+        await send_replacing(update.get_bot(), "msg:dayimg", "", photo=dayview.image(now()))
     elif action in ("t_h", "t_hx"):
         habit, status = habits.get(args[0]), "done" if action == "t_h" else "missed"
         if habit is not None and status == "done":
@@ -1019,6 +1048,11 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_today(update)
 
 
+async def cmd_quiet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await show(update, toggle_quiet())
+
+
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
     await show_habits(update)
@@ -1169,12 +1203,18 @@ async def confirm_restore(update: Update, pending: dict | None) -> str | None:
 
 # ---------- фон и запуск ----------
 
-async def send_replacing(bot, key: str, text: str, markup=None, also: tuple[str, ...] = ()) -> None:
+async def send_replacing(
+    bot, key: str, text: str, markup=None, also: tuple[str, ...] = (), photo: bytes | None = None
+) -> None:
     """Отправляет сообщение и убирает предыдущее с тем же ключом: в чате одно живое напоминание.
 
     also — другие ключи, которые теперь указывают на это же сообщение (общее напоминание).
+    photo — тогда text идёт подписью под картинкой.
     """
-    message = await bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=markup)
+    if photo is None:
+        message = await bot.send_message(config.OWNER_CHAT_ID, text, reply_markup=markup)
+    else:
+        message = await bot.send_photo(config.OWNER_CHAT_ID, photo, caption=text or None, reply_markup=markup)
     old_ids = []
     for k in (key, *also):
         old = db.get_meta(k)
@@ -1190,6 +1230,39 @@ async def send_replacing(bot, key: str, text: str, markup=None, also: tuple[str,
                 await bot.edit_message_reply_markup(config.OWNER_CHAT_ID, int(old), reply_markup=None)
             except TelegramError:
                 pass
+
+
+def caption_length(text: str) -> int:
+    """Длина так, как её считает Telegram: без разметки, в единицах UTF-16."""
+    return len(unescape(re.sub(r"<[^>]+>", "", text)).encode("utf-16-le")) // 2
+
+
+async def send_morning(bot, text: str, overdue: list[reminders.TaskState]) -> None:
+    """Одно утреннее сообщение: картинка дня с планом и «Хвостами».
+
+    Не влезает в подпись — под картинкой короткий заголовок, а весь текст следом.
+    """
+    current = now()
+    markup = kb.morning([(t.id, t.title) for t in overdue[:reminders.TAILS_MAX]])
+    try:
+        image = dayview.image(current)
+    except Exception:  # без картинки план всё равно должен прийти
+        log.exception("Не удалось нарисовать картинку дня")
+        await send_replacing(bot, "msg:digest", text, markup, ("msg:tails",))
+        return
+    short = caption_length(text) <= PHOTO_CAPTION_MAX
+    title = text if short else f"☀️ <b>План на {parsing.format_date(current, current)}</b>"
+    try:
+        if short:
+            await send_replacing(bot, "msg:digest", title, markup, ("msg:tails",), photo=image)
+            return
+        await send_replacing(bot, "msg:digest", title, photo=image)
+    except TelegramError:  # картинка не ушла — план всё равно отправляем текстом
+        log.exception("Не удалось отправить картинку дня")
+        if short:
+            await send_replacing(bot, "msg:digest", text, markup, ("msg:tails",))
+            return
+    await send_replacing(bot, "msg:tails", text, markup)
 
 
 async def send_report(bot, text: str, image: bytes) -> None:
@@ -1210,11 +1283,8 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             bot_, f"msg:task:{reminder.task_id}", reminder.text, kb.reminder(reminder.task_id)
         )
 
-    async def send_digest(text: str) -> None:
-        await send_replacing(bot_, "msg:digest", text, kb.to_today())
-
-    async def send_tails(text: str, overdue: list[reminders.TaskState]) -> None:
-        await send_replacing(bot_, "msg:tails", text, tails_markup(overdue))
+    async def send_digest(text: str, overdue: list[reminders.TaskState]) -> None:
+        await send_morning(bot_, text, overdue)
 
     async def send_weekly(text: str, image: bytes) -> None:
         await send_report(bot_, text, image)
@@ -1247,7 +1317,7 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await habits.check_monthly(now(), send_weekly)
     await habits.check_fasting_eve(now(), send_fast_eve)
     await habits.check_iftar(now(), send_iftar)
-    await reminders.check_digest(now(), send_digest, send_tails)
+    await reminders.check_digest(now(), send_digest)
 
     async def send_backup(data: bytes, name: str) -> None:
         await bot_.send_document(
@@ -1311,7 +1381,7 @@ def build_app(request=None) -> Application:
 
     handlers = {
         "start": cmd_help, "help": cmd_help, "cancel": cmd_cancel, "add": cmd_add,
-        "today": cmd_today, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
+        "today": cmd_today, "quiet": cmd_quiet, "list": cmd_list, "schedule": cmd_schedule, "done": cmd_done, "edit": cmd_edit, "deadline": cmd_deadline,
         "delete": cmd_delete, "categories": cmd_categories, "addcat": cmd_addcat,
         "delcat": cmd_delcat, "setcat": cmd_setcat,
         "backup": cmd_backup, "restore": cmd_restore, "update": cmd_update,

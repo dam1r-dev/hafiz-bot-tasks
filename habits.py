@@ -1,7 +1,7 @@
 """Расписание: повторяющиеся дела по дням недели. Telegram здесь не используется.
 
-В назначенное время приходит «Пора», затем, если ответа нет, вопрос «Уже сделано?»
-через час и ещё через час. Любой ответ прекращает напоминания до следующего раза.
+В назначенное время приходит «Пора» — один раз. Повторный вопрос «Уже сделано?»
+бывает только после кнопки «+1 ч»; неотмеченное собирает вечерний итог.
 """
 import calendar
 import json
@@ -20,7 +20,6 @@ from reminders import in_quiet_hours
 log = logging.getLogger(__name__)
 
 ASK_AGAIN = timedelta(hours=1)
-MAX_ASKS = 3
 LATE = timedelta(minutes=30)
 
 MARKS = {"done": "✅", "skipped": "⏭", "missed": "❌"}
@@ -100,12 +99,6 @@ def progress(habit: Habit, mark: Mark | None, always: bool = False) -> str:
     """« · 47/100» для дел со счётчиком; при нуле молчит, если не always."""
     count = mark.count if mark else 0
     return f" · {count}/{habit.target}" if habit.target and (count or always) else ""
-
-
-def ask_again_at(asks: int, now: datetime) -> datetime | None:
-    """Когда повторить, если не ответят. asks — сколько раз уже спросили. Ночью не повторяем."""
-    again = now + ASK_AGAIN
-    return None if asks >= MAX_ASKS or in_quiet_hours(again) else again
 
 
 def next_time(habit: Habit, today_status: str | None, now: datetime) -> datetime | None:
@@ -713,7 +706,7 @@ def evening_view(day: date) -> Evening:
 
 
 def stop_repeats(day: date, ids: set[int], now: datetime) -> None:
-    """Вечерний итог заменяет повторы «Уже сделано?»; первое напоминание, что ещё впереди, остаётся."""
+    """Вечерний итог заменяет отложенные «+1 ч»; первое напоминание, что ещё впереди, остаётся."""
     for habit, mark in day_items(day):
         if habit.id not in ids:
             continue
@@ -831,14 +824,22 @@ def group_ask(due: list[tuple[Habit, Ask]], day: date) -> Ask:
 # ---------- цикл проверки ----------
 
 async def check_and_send(now: datetime, send: Callable[[Ask], Awaitable[None]]) -> int:
-    """Дела, которым пора в эту минуту, уходят одним сообщением на день. Возвращает число дел."""
+    """Дела, которым пора в эту минуту, уходят одним сообщением на день. Возвращает число дел.
+
+    В тихом режиме «Пора» не шлём и помечаем как спрошенное, чтобы не досылать потом;
+    вопрос после «+1 ч» приходит: его просили.
+    """
     by_day: dict[date, list[tuple[Habit, Ask]]] = {}
-    marks_by_id = {}
+    quiet = db.is_quiet()
     for habit in all_habits():
-        marks_by_id[habit.id] = marks_of(habit.id)
-        ask = next_ask(habit, marks_by_id[habit.id], now)
-        if ask is not None:
-            by_day.setdefault(ask.day, []).append((habit, ask))
+        marks = marks_of(habit.id)
+        ask = next_ask(habit, marks, now)
+        if ask is None:
+            continue
+        if quiet and (ask.day not in marks or not marks[ask.day].asks):
+            db.save_habit_ask(habit.id, ask.day, None)
+            continue
+        by_day.setdefault(ask.day, []).append((habit, ask))
     sent = 0
     for day, due in by_day.items():
         ask = due[0][1] if len(due) == 1 else group_ask(due, day)
@@ -849,9 +850,7 @@ async def check_and_send(now: datetime, send: Callable[[Ask], Awaitable[None]]) 
             if ask.group:
                 db.delete_meta(f"grp:{ask.group}")
             continue  # попробуем через минуту
-        for habit, single in due:
-            marks = marks_by_id[habit.id]
-            asks = (marks[day].asks if day in marks else 0) + 1
-            db.save_habit_ask(habit.id, day, ask_again_at(asks, now))
+        for habit, _ in due:
+            db.save_habit_ask(habit.id, day, None)
         sent += len(due)
     return sent

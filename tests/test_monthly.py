@@ -152,8 +152,8 @@ def test_new_copy_gets_normal_reminders(base):
     row = db.tasks_for_reminders()[0]
     assert row["reminder_stage"] == 0
     state = reminders.state_from_row(row)
-    assert reminders.next_reminder(state, at(2027, 1, 15, 10)).task_id == row["id"]  # за 5 дней
-    assert reminders.next_reminder(state, at(2026, 12, 25, 10)) is None
+    assert reminders.next_reminder(state, at(2027, 1, 19, 10)).task_id == row["id"]  # накануне
+    assert reminders.next_reminder(state, at(2027, 1, 15, 10)) is None
 
 
 def test_reopen_removes_untouched_copy(base):

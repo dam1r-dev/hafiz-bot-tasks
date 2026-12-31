@@ -71,15 +71,22 @@ def tick(moment):
     return out
 
 
-def test_asks_three_times_then_next_day(base):
+def test_asks_once_then_next_day(base):
     db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
     assert tick(at(16, 18, 59)) == []
     assert "Пора" in tick(at(16, 19))[0]
     assert tick(at(16, 19, 1)) == []
-    assert "Уже сделано?" in tick(at(16, 20))[0]
-    assert len(tick(at(16, 21))) == 1
-    assert tick(at(16, 22)) == []
+    assert tick(at(16, 20)) == tick(at(16, 21)) == []
     assert "Пора" in tick(at(17, 19))[0]
+
+
+def test_follow_up_only_after_later(base):
+    db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
+    tick(at(16, 19))
+    db.mark_habit(1, date(2026, 12, 16), "asked", at(16, 20, 30))  # кнопка «+1 ч»
+    assert tick(at(16, 20, 29)) == []
+    assert "Уже сделано?" in tick(at(16, 20, 30))[0]
+    assert tick(at(16, 21, 30)) == []
 
 
 def test_answer_stops_reminders(base):
@@ -149,7 +156,7 @@ def test_digest_with_schedule_only(base):
     db.add_habit("Таджвид", "0123456", "19:00", at(16, 12))
     out = []
 
-    async def send(text):
+    async def send(text, overdue):
         out.append(text)
 
     asyncio.run(reminders.check_digest(at(17, 9), send))
@@ -352,7 +359,8 @@ def test_chat_today(chat):  # noqa: F811
     for label in ("✅ Старое", "✅ 20:00 Таджвид"):
         reply = chat.press(buttons(reply)[label])
     assert "Сделано 5 из 5, машаАллах! 🎉" in reply["text"]
-    assert list(buttons(reply)) == ["✏️ Исправить отметку", "📋 Задачи", "🔁 Расписание"]
+    assert list(buttons(reply)) == [
+        "✏️ Исправить отметку", "🖼 День", "🔕 Тише", "📋 Задачи", "🔁 Расписание"]
 
 
 def test_chat_missed(chat):  # noqa: F811
@@ -529,8 +537,8 @@ def test_counter_before_time_keeps_reminder(chat):  # noqa: F811
     assert "Пора" in text and "10/100" in text
     assert "Подряд" not in press_counter(chat, "h_add:1:{day}:33")["text"]
     mark = habits.marks_of(1)[TODAY]
-    assert (mark.count, mark.next_at) == (43, at(16, 22))  # повтор остался
-    assert "Уже сделано?" in tick(at(16, 22))[0]
+    assert (mark.count, mark.next_at) == (43, None)
+    assert tick(at(16, 22)) == []  # сам повторно не спрашивает
 
 
 def test_counter_reaches_target(chat):  # noqa: F811
@@ -675,10 +683,13 @@ def test_group_regular_heading_and_single(base):
 
 def test_group_repeat_is_grouped(base):
     friday_pair()
-    asks_at(at(18, 10))
+    [first] = asks_at(at(18, 10))
+    assert asks_at(at(18, 11)) == []
+    habits.group_later(first.group, at(18, 10))
     [ask] = asks_at(at(18, 11))
     assert ask.text.startswith("❓ <b>Уже сделано?</b>\n") and ask.members == (1, 2)
     db.mark_habit(1, date(2026, 12, 18), "done")
+    db.mark_habit(2, date(2026, 12, 18), "asked", at(18, 12))
     [single] = asks_at(at(18, 12))  # осталось одно дело — обычный вопрос
     assert single.group == 0 and single.habit_id == 2 and "Уже сделано?" in single.text
 
@@ -753,6 +764,7 @@ def test_job_sends_one_message_and_replaces(chat, monkeypatch):  # noqa: F811
     sent, deleted = run()
     assert len(sent) == 1 and sent[0]["text"].startswith("🕌 <b>Пятница</b>") and deleted == []
     assert list(buttons(sent[0])) == ["✅ Садака", "❌", "✅ Купить вкусняшку домой", "⏰ +1 ч"]  # ❌ в словаре один
+    habits.group_later(int(db.get_meta("grp_seq")), at(18, 14))
     monkeypatch.setattr(bot, "now", lambda: at(18, 15))
     sent, deleted = run()
     assert len(sent) == 1 and "Уже сделано?" in sent[0]["text"]

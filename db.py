@@ -92,6 +92,7 @@ def init_db() -> None:
         _add_column(conn, "habits", "fasting", "INTEGER NOT NULL DEFAULT 0")
         _migrate_counters(conn)
         _migrate_fasting(conn)
+        _migrate_stages(conn)
         seeded = conn.execute("SELECT 1 FROM meta WHERE key = 'seeded'").fetchone()
         if not seeded:
             conn.executemany(
@@ -125,6 +126,21 @@ def _migrate_fasting(conn) -> None:
         if parsing.is_fasting(row["title"]):
             conn.execute("UPDATE habits SET fasting = 1 WHERE id = ?", (row["id"],))
     conn.execute("INSERT INTO meta(key, value) VALUES ('fasting_migrated', '1')")
+
+
+def _migrate_stages(conn) -> None:
+    """Один раз: ступеней было восемь, стало три (1 д, 3 ч, 30 мин).
+
+    Новое значение — сколько из оставшихся ступеней (старые номера 2, 5, 7) уже обработано.
+    """
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'stages_migrated'").fetchone():
+        return
+    conn.execute(
+        "UPDATE tasks SET reminder_stage = CASE WHEN reminder_stage >= 9 THEN ? "
+        "ELSE (reminder_stage > 2) + (reminder_stage > 5) + (reminder_stage > 7) END",
+        (reminders.OVERDUE_STAGE,),
+    )
+    conn.execute("INSERT INTO meta(key, value) VALUES ('stages_migrated', '1')")
 
 
 # ---------- задачи ----------
@@ -299,6 +315,11 @@ def get_meta(key: str) -> str | None:
 def set_meta(key: str, value: str) -> None:
     with _connect() as conn:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+
+def is_quiet() -> bool:
+    """Тихий режим: днём бот молчит."""
+    return get_meta("quiet") == "1"
 
 
 # ---------- категории ----------

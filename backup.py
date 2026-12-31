@@ -32,7 +32,7 @@ REQUIRED = {
 # Состояние «уже отправлено сегодня» принадлежит живой базе: после восстановления не слать заново.
 KEEP_META = (
     "last_digest", "last_weekly", "last_monthly", "last_evening", "last_backup", "avatar",
-    "last_fast_eve", "last_iftar",
+    "last_fast_eve", "last_iftar", "quiet",
 )
 # Ссылки на сообщения Telegram из чужой базы бессмысленны.
 DROP_META_LIKE = ("msg:%", "grp:%")

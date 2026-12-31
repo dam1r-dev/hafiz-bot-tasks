@@ -232,7 +232,7 @@ def test_weekly_and_monthly_same_morning(chat, monkeypatch):  # noqa: F811
     chat.telegram.calls.clear()
     chat.loop.run_until_complete(bot.reminder_job(Context))
     captions = [p["caption"] for name, p in chat.telegram.calls if name == "sendPhoto"]
-    assert len(captions) == 2
+    assert len(captions) == 3  # и утренняя картинка дня
     assert captions[0].startswith("📊 <b>Итоги недели</b>")
     assert captions[1].startswith("📊 <b>Итоги месяца</b> · январь")
 

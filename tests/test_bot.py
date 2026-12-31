@@ -54,7 +54,7 @@ class FakeTelegram(BaseRequest):
             result = {"message_id": self.last_id, "date": 0, "chat": {"id": OWNER, "type": "private"}}
         elif name == "getMe":
             result = {"id": 1, "is_bot": True, "first_name": "H", "username": "hafiz_bot"}
-        elif name in ("sendMessage", "editMessageText"):
+        elif name in ("sendMessage", "editMessageText", "sendPhoto"):
             self.last_id += 1
             result = {"message_id": self.last_id, "date": 0, "chat": {"id": OWNER, "type": "private"}}
         else:
@@ -278,23 +278,26 @@ def test_stranger_is_ignored(chat):
 def test_reminder_and_digest_have_buttons(chat, monkeypatch):
     chat.say("Отчёт завтра 17:00")
     monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
-    db.save_reminder_state(1, 3, NOW)
     chat.telegram.calls.clear()
 
     class Context:
         bot = chat.app.bot
 
     chat.loop.run_until_complete(bot.reminder_job(Context))
+    sent = [p for name, p in chat.telegram.calls if name in ("sendMessage", "sendPhoto")]
+    assert [list(buttons(p)) for p in sent] == [["☀️ Сегодня"]]  # до «3 ч» ещё далеко
+    monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 14, 0, tzinfo=config.TZ))
+    chat.telegram.calls.clear()
+    chat.loop.run_until_complete(bot.reminder_job(Context))
     sent = [p for name, p in chat.telegram.calls if name == "sendMessage"]
-    assert [list(buttons(p)) for p in sent] == [
-        ["✅ Готово", "⏰ +1 ч", "📅 Дата"], ["☀️ Открыть «Сегодня»"]]
+    assert [list(buttons(p)) for p in sent] == [["✅ Готово", "⏰ +1 ч", "📅 Дата"]]
     chat.telegram.calls.clear()
     chat.loop.run_until_complete(bot.reminder_job(Context))
     assert chat.telegram.calls == []
 
     # следующая ступень заменяет прошлое напоминание, а не копится в чате
     first = db.get_meta("msg:task:1")
-    monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 5, 0, tzinfo=config.TZ) + timedelta(hours=11))
+    monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, 17, 5, 0, tzinfo=config.TZ) + timedelta(hours=11, minutes=30))
     chat.loop.run_until_complete(bot.reminder_job(Context))
     deleted = [p for name, p in chat.telegram.calls if name == "deleteMessage"]
     assert [str(p["message_id"]) for p in deleted] == [first]
@@ -343,7 +346,8 @@ def morning(chat, monkeypatch, at):
         bot = chat.app.bot
 
     chat.loop.run_until_complete(bot.reminder_job(Context))
-    return [p for name, p in chat.telegram.calls if name == "sendMessage"]
+    return [{**p, "text": p.get("text", p.get("caption", ""))}
+            for name, p in chat.telegram.calls if name in ("sendMessage", "sendPhoto")]
 
 
 def rows(reply):
@@ -355,8 +359,8 @@ def rows(reply):
 
 def overdue_task(title, when):
     task_id = db.add_task(title, NOW)
-    db.set_deadline(task_id, when, 9)
-    db.save_reminder_state(task_id, 9, when)  # «Просрочено» уже приходило
+    db.set_deadline(task_id, when, reminders.OVERDUE_STAGE)
+    db.save_reminder_state(task_id, reminders.OVERDUE_STAGE, when)  # «Просрочено» уже приходило
     return task_id
 
 
@@ -365,32 +369,133 @@ def test_tails_sent_once_in_the_morning(chat, monkeypatch):
     sent = morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
     assert len(sent) == 1 and "Вчера не сделал — почему?" in sent[0]["text"]  # сводке писать не о чем
     assert rows(sent[0]) == [[("✅ Очень длинное назва…", "tl_done:1"),
-                              ("📅 Сегодня", "tl_today:1"), ("🗓", "move:1")]]
+                              ("📅 Сегодня", "tl_today:1"), ("🗓", "move:1")], [("☀️ Сегодня", "today")]]
     assert db.get_meta("last_digest") == "2026-12-17" and db.get_meta("msg:tails")
     assert morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 1, tzinfo=config.TZ)) == []
     again = morning(chat, monkeypatch, datetime(2026, 12, 18, 9, 0, tzinfo=config.TZ))
     assert len(again) == 1 and "висит 2 дня" in again[0]["text"]
-    assert [name for name, _ in chat.telegram.calls] == ["sendMessage", "deleteMessage"]
+    assert [name for name, _ in chat.telegram.calls] == ["sendPhoto", "deleteMessage"]
 
 
-def test_tails_follow_digest_and_retry_on_failure(chat, monkeypatch):
+def test_morning_is_one_photo_with_digest_and_tails(chat, monkeypatch):
     overdue_task("Старое", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
     chat.say("Новое завтра 17:00")
     at = datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ)
-    db.save_reminder_state(2, 3, NOW)
     monkeypatch.setattr(bot, "now", lambda: at)
 
     class Context:
         bot = chat.app.bot
 
-    chat.telegram.fail.add("sendMessage")
+    chat.telegram.fail |= {"sendMessage", "sendPhoto"}
     with pytest.raises(NetworkError):
         chat.loop.run_until_complete(bot.reminder_job(Context))
     assert db.get_meta("last_digest") is None
     chat.telegram.fail.clear()
-    texts = [p["text"] for p in morning(chat, monkeypatch, at)]
-    digest = next(i for i, t in enumerate(texts) if "Доброе утро" in t)
-    assert "Хвосты" in texts[digest + 1] and "Старое" not in texts[digest]
+    [sent] = morning(chat, monkeypatch, at)
+    assert [name for name, _ in chat.telegram.calls] == ["sendPhoto"]
+    text = sent["caption"]
+    assert text.index("Доброе утро") < text.index("Хвосты") and "Старое" not in text.split("Хвосты")[0]
+    assert [data for row in rows(sent) for _, data in row] == ["tl_done:1", "tl_today:1", "move:1", "today"]
+    assert db.get_meta("msg:digest") == db.get_meta("msg:tails")
+
+
+def test_morning_long_caption_falls_back_to_text(chat, monkeypatch):
+    for i in range(10):
+        overdue_task(f"Задача {i} " + "х" * 80, datetime(2026, 12, 15, 10, i, tzinfo=config.TZ))
+    at = datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ)
+    photo, text = morning(chat, monkeypatch, at)
+    assert photo["caption"] == "☀️ <b>План на 17 декабря</b>" and not photo.get("reply_markup")
+    assert "Хвосты" in text["text"] and rows(text)[-1] == [("☀️ Сегодня", "today")]
+    assert db.get_meta("msg:digest") != db.get_meta("msg:tails")
+    old = {db.get_meta("msg:digest"), db.get_meta("msg:tails")}
+    morning(chat, monkeypatch, at + timedelta(days=1))
+    assert {str(p["message_id"]) for name, p in chat.telegram.calls if name == "deleteMessage"} == old
+
+
+def test_morning_without_picture_goes_as_text(chat, monkeypatch):
+    overdue_task("Старое", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
+    chat.telegram.fail.add("sendPhoto")
+    sent = morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
+    assert [name for name, _ in chat.telegram.calls] == ["sendPhoto", "sendMessage"]
+    assert "Хвосты" in sent[-1]["text"] and db.get_meta("last_digest") == "2026-12-17"
+
+
+def test_tails_button_on_photo_sends_fresh_text(chat, monkeypatch):
+    overdue_task("Первое", datetime(2026, 12, 15, 18, 0, tzinfo=config.TZ))
+    overdue_task("Второе", datetime(2026, 12, 15, 19, 0, tzinfo=config.TZ))
+    morning(chat, monkeypatch, datetime(2026, 12, 17, 9, 0, tzinfo=config.TZ))
+    photo_id = db.get_meta("msg:digest")
+    size = [{"file_id": "p", "file_unique_id": "u", "width": 9, "height": 9}]
+    chat.telegram.calls.clear()
+    message = {**chat._message("x", OWNER), "message_id": int(photo_id), "photo": size}
+    message.pop("text"), message.pop("entities")
+    reply = chat._process({"callback_query": {
+        "id": "1", "chat_instance": "1", "data": "tl_done:1", "message": message,
+        "from": {"id": OWNER, "is_bot": False, "first_name": "D"}}})
+    names = [name for name, _ in chat.telegram.calls]
+    assert "sendMessage" in names and "editMessageText" not in names and "deleteMessage" not in names
+    assert "• Второе" in reply["text"] and "• Первое" not in reply["text"]
+    markup = next(p for name, p in chat.telegram.calls if name == "editMessageReplyMarkup")
+    assert rows(markup) == [[("☀️ Сегодня", "today")]]
+    assert db.get_meta("msg:digest") == photo_id != db.get_meta("msg:tails")
+
+
+def test_day_button_replaces_previous_picture(chat):
+    chat.press("dayimg")
+    first = db.get_meta("msg:dayimg")
+    chat.press("dayimg")
+    names = [name for name, _ in chat.telegram.calls]
+    assert names[:2] == ["sendPhoto", "deleteMessage"] and db.get_meta("msg:dayimg") != first
+
+
+def test_quiet_toggle(chat):
+    assert "🔕 Тише" in buttons(chat.say("/today"))
+    reply = chat.press("quiet")
+    assert reply["text"].startswith(bot.QUIET_ON) and db.is_quiet() and "🔔 Обычно" in buttons(reply)
+    assert chat.say("/quiet")["text"] == bot.QUIET_OFF and not db.is_quiet()
+    assert chat.say("/quiet")["text"] == bot.QUIET_ON and db.is_quiet()
+
+
+def test_quiet_job(chat, monkeypatch):
+    """Днём молчит; утро и итог дня приходят; после выключения — только ближайшая ступень."""
+    db.set_meta("quiet", "1")
+    chat.say("Отчёт завтра 17:00")
+    db.add_habit("Азкары", "0123456", "14:00", NOW - timedelta(days=1))
+    db.add_habit("Чтение", "0123456", "14:00", NOW - timedelta(days=1))
+
+    def run(day, hour, minute=0):
+        monkeypatch.setattr(bot, "now", lambda: datetime(2026, 12, day, hour, minute, tzinfo=config.TZ))
+        chat.telegram.calls.clear()
+
+        class Context:
+            bot = chat.app.bot
+
+        chat.loop.run_until_complete(bot.reminder_job(Context))
+        return [p.get("text", p.get("caption", "")) for name, p in chat.telegram.calls
+                if name in ("sendMessage", "sendPhoto")]
+
+    assert run(16, 14) == []
+    assert db.get_task(1)["reminder_stage"] == 1  # «1 д» уже прошла при создании
+    [evening] = run(16, 22)
+    assert "Азкары" in evening and "Чтение" in evening
+    [digest] = run(17, 9)
+    assert "Доброе утро" in digest
+    assert run(17, 16, 45) == [] and db.get_task(1)["reminder_stage"] == 1
+    db.delete_meta("quiet")
+    [only] = run(17, 16, 46)  # Пора не досылается, из ступеней — только ближайшая
+    assert only.startswith("🚨") and db.get_task(1)["reminder_stage"] == reminders.ALL_STAGES_DONE
+
+
+def test_migration_of_reminder_stages(chat):
+    stages = {0: 0, 1: 0, 2: 0, 3: 1, 4: 1, 5: 1, 6: 2, 7: 2, 8: 3, 9: 4}
+    for old in stages:
+        task_id = db.add_task(f"t{old}", NOW)
+        db.save_reminder_state(task_id, old, NOW)
+    db.delete_meta("stages_migrated")
+    db.init_db()
+    db.init_db()  # второй раз не пересчитывает
+    got = {t["title"]: t["reminder_stage"] for t in db.list_open_tasks()}
+    assert got == {f"t{old}": new for old, new in stages.items()}
 
 
 def test_tails_today_keeps_time_or_2359(chat, monkeypatch):

@@ -91,6 +91,11 @@ def tails(items: list[tuple[int, str]]) -> Markup:
     ])
 
 
+def morning(items: list[tuple[int, str]]) -> Markup:
+    """Утреннее сообщение: кнопки «Хвостов» и переход в «Сегодня»."""
+    return Markup([*tails(items).inline_keyboard, [Button("☀️ Сегодня", callback_data="today")]])
+
+
 def done(task_id: int) -> Markup:
     return Markup([[Button("↩️ Вернуть", callback_data=f"undo:{task_id}"),
                     Button("📋 К списку", callback_data="list")]])
@@ -285,7 +290,7 @@ def to_habits() -> Markup:
     return Markup([[Button("🔁 К расписанию", callback_data="habits")]])
 
 
-def today(items: list[tuple[str, str]], fix: bool = False) -> Markup:
+def today(items: list[tuple[str, str]], fix: bool = False, quiet: bool = False) -> Markup:
     """items: (подпись, callback_data) для ещё не сделанного."""
     rows = []
     for label, data in items[:MAX_TASK_BUTTONS]:
@@ -295,6 +300,8 @@ def today(items: list[tuple[str, str]], fix: bool = False) -> Markup:
         rows.append(row)
     if fix:
         rows.append([Button("✏️ Исправить отметку", callback_data="t_fix")])
+    rows.append([Button("🖼 День", callback_data="dayimg"),
+                 Button("🔔 Обычно" if quiet else "🔕 Тише", callback_data="quiet")])
     rows.append([Button("📋 Задачи", callback_data="list"),
                  Button("🔁 Расписание", callback_data="habits")])
     return Markup(rows)
@@ -305,10 +312,6 @@ def today_fix(items: list[tuple[str, str]]) -> Markup:
             for label, data in items[:MAX_TASK_BUTTONS]]
     rows.append([Button("⬅️ Назад", callback_data="today")])
     return Markup(rows)
-
-
-def to_today() -> Markup:
-    return Markup([[Button("☀️ Открыть «Сегодня»", callback_data="today")]])
 
 
 def stats() -> Markup:

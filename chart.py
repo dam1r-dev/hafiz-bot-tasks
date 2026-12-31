@@ -1,9 +1,12 @@
-"""Графики недели и месяца картинкой (PNG). Telegram и база здесь не используются."""
+"""Графики недели, месяца и расписание дня картинкой (PNG). Telegram и база не используются."""
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+import parsing
 
 FONTS = Path(__file__).parent / "assets" / "fonts"
 SCALE = 2                     # рисуем крупнее и уменьшаем — так линии гладкие
@@ -191,3 +194,178 @@ def render_week(
 def render_month(points: list[Point], title: str, subtitle: str) -> bytes:
     """Одна точка на календарную неделю месяца."""
     return _render(points, title, subtitle)
+
+
+# ---------- расписание дня ----------
+
+DAY_W = 900
+AXIS_L, AXIS_R = 100, 20      # слева подписи часов
+HOUR_H = 88
+SLOT_MIN = 30                 # высота блока — полчаса
+BLOCK_H = HOUR_H * SLOT_MIN // 60
+MAX_COLUMNS = 3               # уже — названия не читаются; лишнее сдвигается ниже
+BLUE = (66, 118, 184)
+# статус -> (заливка, рамка, толщина рамки, цвет текста)
+STYLES = {
+    "done": ((217, 237, 220), GREEN, 2, TEXT),
+    "missed": ((246, 219, 212), RED, 2, TEXT),
+    "skipped": ((228, 226, 222), (176, 170, 160), 2, MUTED),
+    "open": ((242, 234, 221), (214, 201, 180), 2, TEXT),
+    "late": ((242, 234, 221), YELLOW, 4, TEXT),
+    "task": ((220, 232, 247), BLUE, 2, TEXT),
+    "task_done": ((217, 237, 220), GREEN, 2, TEXT),
+}
+
+
+@dataclass(frozen=True)
+class DayItem:
+    kind: str            # habit, task, tail, iftar
+    at: time | None
+    title: str
+    status: str = "open"  # done, missed, skipped, open, late (habit); open, done (task)
+    extra: str = ""       # счётчик «33/100»
+
+
+@dataclass(frozen=True)
+class Placed:
+    item: DayItem
+    top: int             # минуты от полуночи (не раньше времени дела)
+    column: int
+    columns: int
+
+
+def layout_day(items: list[DayItem]) -> list[Placed]:
+    """Пересекающиеся по времени дела — в соседние колонки, блоки не налезают друг на друга."""
+    placed, cluster, ends = [], [], []
+
+    def close() -> None:
+        placed.extend(Placed(item, top, column, len(ends)) for item, top, column in cluster)
+        cluster.clear()
+        ends.clear()
+
+    for item in sorted((i for i in items if i.at is not None and i.kind in ("habit", "task")),
+                       key=lambda i: (i.at, i.kind, i.title)):
+        top = item.at.hour * 60 + item.at.minute
+        if ends and top >= max(ends):
+            close()
+        column = next((n for n, end in enumerate(ends) if end <= top), None)
+        if column is None and len(ends) < MAX_COLUMNS:
+            column = len(ends)
+            ends.append(0)
+        elif column is None:
+            column = ends.index(min(ends))
+            top = ends[column]
+        ends[column] = top + SLOT_MIN
+        cluster.append((item, top, column))
+    close()
+    return placed
+
+
+def _plain(text: str) -> str:
+    """Без эмодзи: в DejaVu цветных значков нет, вместо них были бы квадраты."""
+    return " ".join("".join(c for c in text if ord(c) < 0x1F000 and c not in "\ufe0f\u200d").split())
+
+
+def _fit(draw, text: str, font, width: float) -> str:
+    if draw.textlength(text, font=font) <= width:
+        return text
+    while text and draw.textlength(text + "…", font=font) > width:
+        text = text[:-1]
+    return text.rstrip() + "…" if text else ""
+
+
+def render_day(items: list[DayItem], now: datetime) -> bytes:
+    """Вертикальная шкала дня: дела и задачи по времени, «Хвосты» сверху, красная черта — сейчас."""
+    s = SCALE
+    placed = layout_day(items)
+    tails = [i for i in items if i.kind == "tail"]
+    iftar = next((i for i in items if i.kind == "iftar"), None)
+    day: date = now.date()
+
+    tops = [p.top for p in placed]
+    first = min([7 * 60, *tops]) // 60
+    last = max([23 * 60, *(t + SLOT_MIN for t in tops)])
+    last = -(-last // 60)  # вверх до часа
+
+    header = 90
+    tails_h = 50 + 32 * min(len(tails), 3) + 16 if tails else 0
+    axis_top = header + tails_h + 24
+    height = axis_top + (last - first) * HOUR_H + 24 + 56  # снизу легенда
+
+    img = Image.new("RGB", (DAY_W * s, height * s), BG)
+    draw = ImageDraw.Draw(img)
+    title_font, text_font, small = _font(36, True), _font(23), _font(20)
+    bold = _font(20, True)
+
+    def box(x0, y0, x1, y1, fill, outline=None, width=0, radius=10):
+        draw.rounded_rectangle([x0 * s, y0 * s, x1 * s, y1 * s], radius=radius * s,
+                               fill=fill, outline=outline, width=width * s)
+
+    def put(x, y, text, font, fill=TEXT, anchor="la"):
+        draw.text((x * s, y * s), text, font=font, fill=fill, anchor=anchor)
+
+    put(24, 28, parsing.format_day(day), title_font)
+    if iftar:
+        put(DAY_W - 24, 42, f"ифтар ≈{iftar.at:%H:%M}", bold, GREEN, "ra")
+
+    if tails:
+        box(20, header, DAY_W - 20, header + tails_h - 4, (250, 232, 225), RED, 2)
+        put(40, header + 14, f"Хвосты: {len(tails)}", _font(24, True), RED)
+        for n, item in enumerate(tails[:3]):
+            line = _fit(draw, f"• {_plain(item.title)}", text_font, (DAY_W - 90) * s)
+            put(40, header + 50 + 32 * n, line, text_font)
+
+    def y_of(minutes: float) -> float:
+        return axis_top + (minutes - first * 60) * HOUR_H / 60
+
+    minute = now.hour * 60 + now.minute
+    show_now = first * 60 <= minute <= last * 60
+    for hour in range(first, last + 1):
+        y = y_of(hour * 60)
+        draw.line([(AXIS_L * s, y * s), ((DAY_W - AXIS_R) * s, y * s)], fill=GRID, width=2 * s)
+        if not (show_now and abs(hour * 60 - minute) < 30):  # не под подписью «сейчас»
+            put(AXIS_L - 14, y, f"{hour:02}:00", small, MUTED, "rm")
+    if show_now:
+        y = y_of(minute)  # черта под блоками: текст она не перечёркивает
+        draw.line([((AXIS_L - 8) * s, y * s), ((DAY_W - 2) * s, y * s)], fill=RED, width=3 * s)
+        put(AXIS_L - 14, y - 2, "сейчас", _font(18, True), RED, "rd")
+        put(AXIS_L - 14, y + 2, f"{now:%H:%M}", bold, RED, "ra")
+
+    area = DAY_W - AXIS_R - AXIS_L - 8
+    for p in placed:
+        item = p.item
+        width = area / p.columns
+        x0 = AXIS_L + 8 + p.column * width
+        x1 = x0 + width - 6
+        y0 = y_of(p.top) + 1
+        y1 = y0 + BLOCK_H - 3
+        key = item.status if item.kind == "habit" else "task_done" if item.status == "done" else "task"
+        fill, outline, border, ink = STYLES[key]
+        box(x0, y0, x1, y1, fill, outline, border)
+        middle = (y0 + y1) / 2
+        left = x0 + 10
+        if item.kind == "task":  # флажок
+            pole = x0 + 12
+            draw.line([(pole * s, (y0 + 8) * s), (pole * s, (y1 - 7) * s)], fill=outline, width=3 * s)
+            draw.polygon([(pole * s, (y0 + 8) * s), ((pole + 16) * s, (y0 + 15) * s),
+                          (pole * s, (y0 + 22) * s)], fill=outline)
+            left = x0 + 36
+        right = x1 - 10
+        if item.extra:
+            put(right, middle, item.extra, bold, ink, "rm")
+            right -= draw.textlength(item.extra, font=bold) / s + 8
+        label = _fit(draw, f"{item.at:%H:%M} {_plain(item.title)}", text_font, (right - left) * s)
+        put(left, middle, label, text_font, ink, "lm")
+
+    x, y = 24, height - 34
+    for key, name in (("done", "сделано"), ("missed", "не сделано"), ("skipped", "пропуск"),
+                      ("late", "не отмечено"), ("open", "впереди"), ("task", "задача")):
+        fill, outline, border, _ = STYLES[key]
+        box(x, y - 10, x + 22, y + 10, fill, outline, border, radius=5)
+        put(x + 30, y, name, small, MUTED, "lm")
+        x += 30 + draw.textlength(name, font=small) / s + 14
+
+    img = img.resize((DAY_W, height), Image.LANCZOS)
+    out = BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
